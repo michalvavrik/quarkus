@@ -8,7 +8,10 @@ import java.net.URI;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.logging.Handler;
 import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import jakarta.inject.Inject;
 
@@ -34,6 +37,7 @@ import io.vertx.core.http.HttpClientRequest;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
+import io.vertx.core.http.HttpServerRequest;
 import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetClientOptions;
 import io.vertx.core.net.NetSocket;
@@ -42,6 +46,7 @@ import io.vertx.core.net.NetSocket;
 public class SpiffeX509SvidRefreshTest {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
+    private static final String LOG_CATEGORY = "io.quarkus.spiffe.client.runtime.internal.tls";
 
     @RegisterExtension
     static final QuarkusExtensionTest TEST = new QuarkusExtensionTest()
@@ -54,16 +59,7 @@ public class SpiffeX509SvidRefreshTest {
             // the unchanged SVID is only visible in the trace log
             .overrideConfigKey("quarkus.log.category.\"io.quarkus.spiffe.client.runtime.internal.tls\".min-level", "TRACE")
             .overrideRuntimeConfigKey("quarkus.log.category.\"io.quarkus.spiffe.client.runtime.internal.tls\".level",
-                    "TRACE")
-            .setLogRecordPredicate(record -> record.getLoggerName().startsWith("io.quarkus.spiffe.client.runtime"))
-            .assertLogRecords(records -> {
-                List<String> messages = records.stream().map(LogRecord::getMessage).toList();
-                assertThat(messages).anyMatch(m -> m.contains("exceeds a quarter of the SVID lifetime"));
-                assertThat(messages).anyMatch(m -> m.contains("expired at"));
-                assertThat(messages).anyMatch(m -> m.contains("no longer issues an X.509-SVID"));
-                assertThat(messages).anyMatch(m -> m.contains("works again"));
-                assertThat(messages).anyMatch(m -> m.contains("is unchanged"));
-            });
+                    "TRACE");
 
     @X509Svid(tls = "spiffe-refresh")
     static class TlsConfigurations {
@@ -80,16 +76,33 @@ public class SpiffeX509SvidRefreshTest {
 
     private TlsConfiguration configuration;
     private HttpServer server;
+    // each test asserts the messages it causes, so a test also passes when it runs alone
+    private final List<String> logMessages = new CopyOnWriteArrayList<>();
+    private final Handler logHandler = new Handler() {
+        @Override
+        public void publish(LogRecord record) {
+            logMessages.add(record.getMessage());
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+        }
+    };
 
     @BeforeEach
     void startServer() throws Exception {
+        Logger.getLogger(LOG_CATEGORY).addHandler(logHandler);
         configuration = registry.get("spiffe-refresh").orElseThrow();
         server = vertx.createHttpServer(new HttpServerOptions()
                 .setSsl(true)
                 .setKeyCertOptions(configuration.getKeyStoreOptions())
                 .setTrustOptions(configuration.getTrustStoreOptions())
                 .setClientAuth(ClientAuth.REQUIRED))
-                .requestHandler(request -> request.response().end());
+                .requestHandler(SpiffeX509SvidRefreshTest::respondWithPeerCertificateSerial);
         server.listen(0, "localhost").await(TIMEOUT);
     }
 
@@ -101,6 +114,7 @@ public class SpiffeX509SvidRefreshTest {
         await().atMost(TIMEOUT).ignoreExceptions()
                 .untilAsserted(() -> assertThat(lifetime(presentedCertificate())).isGreaterThan(TIMEOUT));
         server.close().await(TIMEOUT);
+        Logger.getLogger(LOG_CATEGORY).removeHandler(logHandler);
     }
 
     @Test
@@ -119,6 +133,7 @@ public class SpiffeX509SvidRefreshTest {
         X509Certificate reused = presentedCertificate();
         await().during(Duration.ofMillis(2500)).atMost(TIMEOUT).ignoreExceptions()
                 .until(() -> presentedCertificate().equals(reused));
+        assertThat(logMessages).anyMatch(m -> m.contains("is unchanged"));
     }
 
     @Test
@@ -134,6 +149,8 @@ public class SpiffeX509SvidRefreshTest {
         admin(SpiffeX509TestResource.MODE_PATH, "HEALTHY");
         await().atMost(TIMEOUT).ignoreExceptions()
                 .untilAsserted(() -> assertThat(lifetime(presentedCertificate())).isGreaterThan(TIMEOUT));
+        assertThat(logMessages).anyMatch(m -> m.contains("exceeds a quarter of the SVID lifetime"));
+        assertThat(logMessages).anyMatch(m -> m.contains("expired at"));
     }
 
     @Test
@@ -143,31 +160,79 @@ public class SpiffeX509SvidRefreshTest {
         await().atMost(TIMEOUT).until(() -> !handshakeWorks());
         admin(SpiffeX509TestResource.MODE_PATH, "HEALTHY");
         await().atMost(TIMEOUT).until(this::handshakeWorks);
+        assertThat(logMessages).anyMatch(m -> m.contains("no longer issues an X.509-SVID"));
+        assertThat(logMessages).anyMatch(m -> m.contains("works again"));
     }
 
     @Test
-    void deniedWorkloadCannotResumeASession() throws Exception {
-        // without keep-alive every request opens a connection, the second one resumes the session of the first
+    void serverValidatesTheCurrentSvidOfTheClientOnEveryConnection() throws Exception {
+        // without keep-alive every request opens a connection, and the client keeps its TLS sessions
         HttpClient client = vertx.createHttpClient(new HttpClientOptions()
                 .setSsl(true)
                 .setKeepAlive(false)
                 .setKeyCertOptions(configuration.getKeyStoreOptions())
                 .setTrustOptions(configuration.getTrustStoreOptions()));
         try {
-            assertThat(get(client)).isEqualTo(200);
-            admin(SpiffeX509TestResource.MODE_PATH, "PERMISSION_DENIED");
-            await().atMost(TIMEOUT).until(() -> !handshakeWorks());
-            assertThatThrownBy(() -> get(client)).hasStackTraceContaining("no X.509-SVID is available");
+            String firstSerial = get(client, server);
+            X509Certificate current = presentedCertificate();
+            await().atMost(TIMEOUT).ignoreExceptions()
+                    .untilAsserted(() -> assertThat(presentedCertificate()).isNotEqualTo(current));
+            // a resumed session would show the server the client certificate of the first connection, whatever
+            // happened to it since; the server issues no session ticket, so the client presents its rotated SVID
+            assertThat(get(client, server)).isNotEqualTo(firstSerial);
         } finally {
             client.close().await(TIMEOUT);
         }
     }
 
-    private int get(HttpClient client) throws Exception {
+    @Test
+    void clientRejectsAResumedSessionOnceTheServerSvidExpired() throws Exception {
+        admin(SpiffeX509TestResource.X509_SVID_TTL_PATH, "PT4S");
+        await().atMost(TIMEOUT).ignoreExceptions().untilAsserted(
+                () -> assertThat(lifetime(presentedCertificate())).isLessThanOrEqualTo(Duration.ofSeconds(4)));
+        // a server that authenticates no client issues session tickets, as a server without this extension does
+        HttpServer ticketServer = vertx.createHttpServer(new HttpServerOptions()
+                .setSsl(true)
+                .setKeyCertOptions(configuration.getKeyStoreOptions()))
+                .requestHandler(request -> request.response().end("resumable"));
+        ticketServer.listen(0, "localhost").await(TIMEOUT);
+        HttpClient client = vertx.createHttpClient(new HttpClientOptions()
+                .setSsl(true)
+                .setKeepAlive(false)
+                .setKeyCertOptions(configuration.getKeyStoreOptions())
+                .setTrustOptions(configuration.getTrustStoreOptions()));
+        try {
+            assertThat(get(client, ticketServer)).isEqualTo("resumable");
+            // the SVID that the server presented in the first handshake expires, the server rotates to a valid one
+            await().pollDelay(Duration.ofSeconds(5)).atMost(TIMEOUT).until(() -> true);
+            assertThatThrownBy(() -> get(client, ticketServer))
+                    .hasStackTraceContaining("does not chain to the trust bundle");
+            // the client dropped the session, so this is a full handshake that validates the rotated SVID
+            assertThat(get(client, ticketServer)).isEqualTo("resumable");
+        } finally {
+            client.close().await(TIMEOUT);
+            ticketServer.close().await(TIMEOUT);
+        }
+    }
+
+    private static void respondWithPeerCertificateSerial(HttpServerRequest request) {
+        try {
+            X509Certificate peer = (X509Certificate) request.connection().peerCertificates().getFirst();
+            request.response().end(peer.getSerialNumber().toString());
+        } catch (Exception e) {
+            request.response().setStatusCode(500).end(e.toString());
+        }
+    }
+
+    private String get(HttpClient client, HttpServer server) throws Exception {
         return client.request(HttpMethod.GET, server.actualPort(), "localhost", "/")
                 .compose(HttpClientRequest::send)
+                .compose(response -> {
+                    assertThat(response.statusCode()).isEqualTo(200);
+                    return response.body();
+                })
                 .await(TIMEOUT)
-                .statusCode();
+                .toString();
     }
 
     // a fresh client per handshake, so no TLS session is resumed and the server has to present its current certificate

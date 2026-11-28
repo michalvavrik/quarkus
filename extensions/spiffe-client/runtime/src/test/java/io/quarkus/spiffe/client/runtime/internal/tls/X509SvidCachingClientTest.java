@@ -8,6 +8,7 @@ import java.security.KeyPair;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionException;
@@ -40,9 +41,8 @@ class X509SvidCachingClientTest {
 
     private static final String SPIFFE_ID = "spiffe://test.quarkus.io/workload";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
-    // startup gives up after two seconds, a failed tick is retried after half a second when the period is a second or more
-    private static final Timing FAST = new Timing(Duration.ofSeconds(2), Duration.ofMillis(100), Duration.ofMillis(200),
-            Duration.ofMillis(500), Duration.ofSeconds(1));
+    // startup gives up after two seconds, a failed fetch is retried after 100 to 200 milliseconds
+    private static final Timing FAST = new Timing(Duration.ofSeconds(2), Duration.ofMillis(100), Duration.ofMillis(200));
 
     private static Vertx vertx;
     private static PrivateKey key;
@@ -128,21 +128,23 @@ class X509SvidCachingClientTest {
     }
 
     @Test
-    void longPeriodRetriesAFailedTickOnce() {
+    void failedRefreshIsRetriedUntilItSucceeds() {
         StubClient agent = new StubClient(document(leaf));
+        Instant started = Instant.now();
         client = start(agent, FAST, Duration.ofSeconds(2));
         agent.document = document(rotatedLeaf);
-        agent.failuresLeft = 1;
-        // the tick at two seconds fails, its retry half a second later brings the rotated document before the next tick
+        agent.failuresLeft = 3;
+        // the tick at two seconds fails, and so do two retries; the third retry brings the rotated document
         await().atMost(TIMEOUT).until(() -> client.getCurrentWorkloadCertificate() == agent.document);
-        assertThat(agent.fetches).hasValue(3);
+        assertThat(agent.fetches).hasValue(5);
+        // long before the next tick at four seconds
+        assertThat(Duration.between(started, Instant.now())).isLessThan(Duration.ofMillis(3500));
     }
 
     @Test
-    void shortPeriodLeavesTheRetryToTheNextTick() {
-        // a retry would block the ticks for its whole delay, so the document could not be replaced in time
-        Timing slowRetry = new Timing(FAST.startupTimeout(), FAST.startupBackoff(), FAST.startupMaxBackoff(),
-                Duration.ofSeconds(30), Duration.ofSeconds(1));
+    void backoffNeverExceedsTheRefreshPeriod() {
+        // with this back-off alone, the retry would come thirty seconds after the failed tick
+        Timing slowRetry = new Timing(FAST.startupTimeout(), Duration.ofSeconds(30), Duration.ofSeconds(30));
         StubClient agent = new StubClient(document(leaf));
         client = start(agent, slowRetry, Duration.ofMillis(300));
         agent.document = document(rotatedLeaf);
@@ -177,6 +179,19 @@ class X509SvidCachingClientTest {
     }
 
     @Test
+    void deniedWorkloadGetsItsDocumentBackBeforeTheNextTick() {
+        StubClient agent = new StubClient(document(leaf));
+        Instant started = Instant.now();
+        client = start(agent, FAST, Duration.ofSeconds(2));
+        agent.failure = new SpiffeAuthorizationException("PERMISSION_DENIED: no identity issued");
+        agent.failuresLeft = 2;
+        // the tick at two seconds is denied, and so is the first retry
+        await().atMost(TIMEOUT).until(() -> client.getCurrentWorkloadCertificate() == null);
+        await().atMost(TIMEOUT).until(() -> client.getCurrentWorkloadCertificate() == agent.document);
+        assertThat(Duration.between(started, Instant.now())).isLessThan(Duration.ofMillis(3500));
+    }
+
+    @Test
     void stopCancelsTheTicksAndCloseDropsTheDocument() {
         StubClient agent = new StubClient(document(leaf));
         client = start(agent, FAST, Duration.ofMillis(100));
@@ -190,10 +205,14 @@ class X509SvidCachingClientTest {
     }
 
     @Test
-    void refreshPeriodMustBePositive() {
+    void refreshPeriodMustBeAtLeastOneMillisecond() {
         client = new X509SvidCachingClientImpl(new StubClient(document(leaf)), FAST);
         assertThatThrownBy(() -> initialize(client, Duration.ZERO).await().atMost(TIMEOUT))
                 .isInstanceOf(ConfigurationException.class);
+        // positive, but the Vert.x timer cannot be scheduled with it
+        assertThatThrownBy(() -> initialize(client, Duration.ofNanos(500_000)).await().atMost(TIMEOUT))
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessageContaining("at least one millisecond");
     }
 
     private X509SvidCachingClientImpl start(StubClient agent, Timing timing, Duration refreshPeriod) {

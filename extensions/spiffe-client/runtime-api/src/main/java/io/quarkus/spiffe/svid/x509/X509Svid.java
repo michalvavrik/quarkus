@@ -49,6 +49,10 @@ public @interface X509Svid {
      * carries this SPIFFE ID in its URI Subject Alternative Name; set the {@link #SAME_TRUST_DOMAIN} policy to authorize
      * any peer from this workload's trust domain instead.
      * <p>
+     * A TLS configuration that a client uses should always declare the SPIFFE ID of the server. Hostname verification does
+     * not apply to an X.509-SVID, so with the {@link #SAME_TRUST_DOMAIN} policy the client accepts any workload of the
+     * trust domain as the server.
+     * <p>
      * The value can be a property expression. In this case, the SPIFFE client attempts to use the configured value
      * instead: {@code @X509Svid(spiffeId = "${my.peer.spiffe-id}")}. Additionally, the property expression can specify a
      * default value: {@code @X509Svid(spiffeId = "${my.peer.spiffe-id:spiffe://example.org/keycloak}")}.

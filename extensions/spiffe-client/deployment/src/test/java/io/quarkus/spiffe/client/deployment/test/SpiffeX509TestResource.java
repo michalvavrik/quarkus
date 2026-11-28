@@ -25,6 +25,8 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.asn1.x509.BasicConstraints;
@@ -55,6 +57,7 @@ import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpServerRequest;
+import io.vertx.core.net.PemKeyCertOptions;
 import io.vertx.core.net.SocketAddress;
 import io.vertx.grpc.common.GrpcStatus;
 import io.vertx.grpc.common.ServiceName;
@@ -69,6 +72,10 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
     static final String MODE_PATH = "/api/mode";
     static final String X509_SVID_TTL_PATH = "/api/x509-svid-ttl";
     static final String X509_SVID_REUSE_PATH = "/api/x509-svid-reuse";
+    static final String OIDC_PROVIDER_REQUESTS_PATH = "/api/oidc-provider-requests";
+    // the endpoint 'x509.slow-start.quarkus.spiffe-client.endpoint-socket' holds its first X.509-SVID answer back this
+    // long, as an agent that is still starting does
+    private static final Duration SLOW_START_DELAY = Duration.ofSeconds(2);
     private static final Duration DEFAULT_X509_SVID_TTL = Duration.ofDays(1);
 
     private static final ServiceName SERVICE_NAME = ServiceName.create("SpiffeWorkloadAPI");
@@ -84,6 +91,9 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
     private volatile Duration x509SvidTtl = DEFAULT_X509_SVID_TTL;
     private volatile boolean reuseX509Svid;
     private volatile WorkloadSvid reusedX509Svid;
+    private volatile HttpServer slowStartGrpcServer;
+    private volatile HttpServer oidcProviderServer;
+    private final AtomicInteger oidcProviderRequests = new AtomicInteger();
 
     private enum X509Mode {
         HEALTHY,
@@ -95,6 +105,7 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
         CORRUPTED_CERT,
         PERMISSION_DENIED,
         UNAVAILABLE,
+        STALLED,
         GRPC_DOWN
     }
 
@@ -133,9 +144,52 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
                     "Expected to start HTTP server on a random port, but got " + httpServer.actualPort());
         }
 
+        slowStartGrpcServer = vertx.createHttpServer(new HttpServerOptions());
+        try {
+            slowStartGrpcServer.requestHandler(createGrpcServer(SLOW_START_DELAY))
+                    .listen(SocketAddress.inetSocketAddress(0, "127.0.0.1"))
+                    .toCompletionStage()
+                    .toCompletableFuture()
+                    .get(20, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to start slow X509 test gRPC server", e);
+        }
+        startOidcProvider();
+
         return Map.of(
                 "x509.quarkus.spiffe-client.endpoint-socket", "tcp://127.0.0.1:" + grpcServer.actualPort(),
-                "spiffe.x509.test.admin-url", "http://127.0.0.1:" + httpServer.actualPort());
+                "x509.slow-start.quarkus.spiffe-client.endpoint-socket", "tcp://127.0.0.1:" + slowStartGrpcServer.actualPort(),
+                "spiffe.x509.test.admin-url", "http://127.0.0.1:" + httpServer.actualPort(),
+                "spiffe.x509.test.oidc-provider-url", "https://localhost:" + oidcProviderServer.actualPort());
+    }
+
+    // presents the secondary X.509-SVID and answers the OIDC discovery, so only a client that trusts the test trust
+    // domain gets an answer
+    private void startOidcProvider() {
+        WorkloadSvid svid = certMaterial.secondarySvid(DEFAULT_X509_SVID_TTL);
+        try {
+            oidcProviderServer = vertx.createHttpServer(new HttpServerOptions()
+                    .setSsl(true)
+                    .setKeyCertOptions(new PemKeyCertOptions()
+                            .setCertValue(Buffer.buffer(pem("CERTIFICATE", svid.chain().getFirst().getEncoded())))
+                            .setKeyValue(Buffer.buffer(pem("PRIVATE KEY", svid.privateKey().getEncoded())))));
+            oidcProviderServer.requestHandler(request -> {
+                oidcProviderRequests.incrementAndGet();
+                request.response().putHeader("content-type", "application/json").end(
+                        "{\"token_endpoint\":\"https://localhost:" + oidcProviderServer.actualPort() + "/token\"}");
+            })
+                    .listen(SocketAddress.inetSocketAddress(0, "localhost"))
+                    .toCompletionStage()
+                    .toCompletableFuture()
+                    .get(20, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to start X509 test OIDC provider", e);
+        }
+    }
+
+    private static String pem(String type, byte[] der) {
+        return "-----BEGIN " + type + "-----\n" + Base64.getMimeEncoder(64, new byte[] { '\n' }).encodeToString(der)
+                + "\n-----END " + type + "-----\n";
     }
 
     @Override
@@ -150,6 +204,20 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
         if (httpServer != null) {
             try {
                 httpServer.close().await(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                // ignore
+            }
+        }
+        if (slowStartGrpcServer != null) {
+            try {
+                slowStartGrpcServer.close().await(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                // ignore
+            }
+        }
+        if (oidcProviderServer != null) {
+            try {
+                oidcProviderServer.close().await(10, TimeUnit.SECONDS);
             } catch (Exception e) {
                 // ignore
             }
@@ -169,7 +237,7 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
     private void startGrpcServer() {
         grpcServer = vertx.createHttpServer(new HttpServerOptions());
         try {
-            grpcServer.requestHandler(createGrpcServer())
+            grpcServer.requestHandler(createGrpcServer(Duration.ZERO))
                     .listen(grpcAddress)
                     .toCompletionStage()
                     .toCompletableFuture()
@@ -179,8 +247,9 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
         }
     }
 
-    private GrpcServer createGrpcServer() {
+    private GrpcServer createGrpcServer(Duration firstAnswerDelay) {
         GrpcServer server = GrpcServer.server(vertx);
+        AtomicBoolean firstAnswer = new AtomicBoolean(true);
         server.callHandler(request -> {
             if (!SERVICE_NAME.equals(request.serviceName())) {
                 request.response().status(GrpcStatus.UNIMPLEMENTED).end();
@@ -208,8 +277,18 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
                         .end();
                 return;
             }
+            if (mode == X509Mode.STALLED) {
+                // the stream stays open without an answer
+                return;
+            }
             if (FETCH_X509_SVID_METHOD.equals(request.methodName())) {
-                request.handler(message -> handleFetchX509Svid(request, message));
+                request.handler(message -> {
+                    if (firstAnswer.compareAndSet(true, false) && !firstAnswerDelay.isZero()) {
+                        vertx.setTimer(firstAnswerDelay.toMillis(), id -> handleFetchX509Svid(request, message));
+                    } else {
+                        handleFetchX509Svid(request, message);
+                    }
+                });
             } else {
                 request.response().status(GrpcStatus.UNIMPLEMENTED).end();
             }
@@ -304,6 +383,8 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
             handleX509SvidTtlRequest(request);
         } else if (X509_SVID_REUSE_PATH.equals(request.path())) {
             handleX509SvidReuseRequest(request);
+        } else if (OIDC_PROVIDER_REQUESTS_PATH.equals(request.path())) {
+            request.response().putHeader("content-type", "text/plain").end(Integer.toString(oidcProviderRequests.get()));
         } else {
             request.response().setStatusCode(404).end();
         }
@@ -381,7 +462,7 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
                     });
                 } else if (oldMode == X509Mode.GRPC_DOWN && newMode != X509Mode.GRPC_DOWN) {
                     grpcServer = vertx.createHttpServer(new HttpServerOptions());
-                    grpcServer.requestHandler(createGrpcServer())
+                    grpcServer.requestHandler(createGrpcServer(Duration.ZERO))
                             .listen(grpcAddress)
                             .onComplete(ar -> {
                                 if (ar.failed()) {

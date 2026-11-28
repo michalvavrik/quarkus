@@ -3,11 +3,20 @@ package io.quarkus.spiffe.client.deployment.test;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
+import java.security.KeyPair;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 import jakarta.inject.Inject;
 
@@ -21,13 +30,17 @@ import io.quarkus.test.QuarkusExtensionTest;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.tls.TlsConfiguration;
 import io.quarkus.tls.TlsConfigurationRegistry;
+import io.smallrye.certs.CertificateUtils;
+import io.smallrye.certs.KeyAlgorithm;
 import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.ClientAuth;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
+import io.vertx.core.net.PemKeyCertOptions;
 
 @QuarkusTestResource(SpiffeX509TestResource.class)
 class SpiffeX509SvidTlsRegistryTest {
@@ -96,17 +109,91 @@ class SpiffeX509SvidTlsRegistryTest {
             TlsConfiguration clientConfiguration = registry.get("spiffe-peer").orElseThrow();
             assertThat(get(clientConfiguration, server.actualPort())).isEqualTo(WORKLOAD_SPIFFE_ID);
 
-            // TLS 1.3 only, even where the peer would allow TLS 1.2
-            assertThatThrownBy(() -> get(clientConfiguration, server.actualPort(),
-                    new HttpClientOptions().setEnabledSecureTransportProtocols(Set.of("TLSv1.2"))))
-                    .hasStackTraceContaining("negotiated TLSv1.2, TLS 1.3 is required");
-
             TlsConfiguration unauthorized = registry.get("spiffe-other").orElseThrow();
             assertThatThrownBy(() -> get(unauthorized, server.actualPort()))
                     .hasStackTraceContaining("is not authorized by the TLS configuration 'spiffe-other'");
         } finally {
             server.close().await(TIMEOUT);
         }
+    }
+
+    @Test
+    void serverDoesNotPresentTheSvidOverTls12() throws Exception {
+        TlsConfiguration serverConfiguration = registry.get("spiffe-any").orElseThrow();
+        // Vert.x options enable TLS 1.2 unless they come from the registry
+        HttpServer server = vertx.createHttpServer(new HttpServerOptions()
+                .setSsl(true)
+                .setKeyCertOptions(serverConfiguration.getKeyStoreOptions())
+                .setTrustOptions(serverConfiguration.getTrustStoreOptions())
+                .setClientAuth(ClientAuth.REQUIRED))
+                .requestHandler(request -> request.response().end());
+        server.listen(0, "localhost").await(TIMEOUT);
+        try {
+            // TLS 1.2 sends the server certificate in clear, before the client has to authenticate
+            assertThat(certificatesPresentedTo(server.actualPort(), "TLSv1.2")).isEmpty();
+            assertThat(certificatesPresentedTo(server.actualPort(), "TLSv1.3")).hasSize(1);
+        } finally {
+            server.close().await(TIMEOUT);
+        }
+    }
+
+    @Test
+    void clientRejectsAServerOverTls12() throws Exception {
+        KeyPair keyPair = KeyAlgorithm.EC_P256.generateKeyPair();
+        X509Certificate certificate = CertificateUtils.generateCertificate(keyPair, "localhost", List.of("DNS:localhost"),
+                Duration.ofDays(1), null, KeyAlgorithm.EC_P256);
+        HttpServer server = vertx.createHttpServer(new HttpServerOptions()
+                .setSsl(true)
+                .setEnabledSecureTransportProtocols(Set.of("TLSv1.2"))
+                .setKeyCertOptions(new PemKeyCertOptions()
+                        .setCertValue(Buffer.buffer(pem("CERTIFICATE", certificate.getEncoded())))
+                        .setKeyValue(Buffer.buffer(pem("PRIVATE KEY", keyPair.getPrivate().getEncoded())))))
+                .requestHandler(request -> request.response().end());
+        server.listen(0, "localhost").await(TIMEOUT);
+        try {
+            TlsConfiguration clientConfiguration = registry.get("spiffe-any").orElseThrow();
+            // Vert.x options enable TLS 1.2 unless they come from the registry
+            assertThatThrownBy(() -> get(clientConfiguration, server.actualPort()))
+                    .hasStackTraceContaining("negotiated TLSv1.2, TLS 1.3 is required");
+        } finally {
+            server.close().await(TIMEOUT);
+        }
+    }
+
+    // the handshake of a client that has no certificate and records what the server presents
+    private static List<X509Certificate> certificatesPresentedTo(int port, String protocol) throws Exception {
+        List<X509Certificate> presented = new CopyOnWriteArrayList<>();
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, new TrustManager[] { new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                presented.add(chain[0]);
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        } }, null);
+        try (SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket("localhost", port)) {
+            socket.setEnabledProtocols(new String[] { protocol });
+            socket.setSoTimeout((int) TIMEOUT.toMillis());
+            socket.startHandshake();
+            // TLS 1.3 reports the refusal of a client without a certificate on the first read
+            socket.getInputStream().read();
+        } catch (IOException expected) {
+            // no server completes this handshake, the client has no X.509-SVID
+        }
+        return presented;
+    }
+
+    private static String pem(String type, byte[] der) {
+        return "-----BEGIN " + type + "-----\n" + Base64.getMimeEncoder(64, new byte[] { '\n' }).encodeToString(der)
+                + "\n-----END " + type + "-----\n";
     }
 
     private String get(TlsConfiguration configuration, int port) throws Exception {

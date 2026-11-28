@@ -3,6 +3,7 @@ package io.quarkus.spiffe.client.runtime.internal.tls;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -47,13 +48,15 @@ interface X509SvidCachingClient {
         // completes once the first document is in place, fails when none was obtained within the startup timeout
         void initialize(Vertx vertx, Duration refreshPeriod, Consumer<Runnable> onStop, Consumer<Throwable> onFailure,
                 Consumer<WorkloadCertificateDocument> onComplete) {
-            if (refreshPeriod.isNegative() || refreshPeriod.isZero()) {
-                throw new ConfigurationException("The X.509-SVID refresh period must be positive, got " + refreshPeriod);
+            // the Vert.x timer works in milliseconds, in prod it should be longer, but millis are good for testing
+            if (refreshPeriod.toMillis() < 1) {
+                throw new ConfigurationException("The X.509-SVID refresh period must be at least one millisecond, got "
+                        + refreshPeriod, Set.of("quarkus.spiffe-client.x509-svid.refresh-period"));
             }
             this.refreshPeriod = refreshPeriod;
             fetch()
                     .onFailure(X509SvidCachingClientImpl::retryable).retry()
-                    .withBackOff(timing.startupBackoff(), timing.startupMaxBackoff())
+                    .withBackOff(timing.backoff(), timing.maxBackoff())
                     .expireIn(timing.startupTimeout().toMillis())
                     .onFailure().transform(failure -> new SpiffeConnectionException(retryable(failure)
                             ? "No X.509-SVID was obtained from the Workload API within " + timing.startupTimeout()
@@ -93,16 +96,18 @@ interface X509SvidCachingClient {
         }
 
         private void refresh() {
-            // the previous fetch may still be running, bounded by the timeouts of the client; this tick is skipped then
+            // the previous fetch may still be running or waiting for its retry, this tick is skipped then
             if (closed || !fetching.compareAndSet(false, true)) {
                 return;
             }
-            Uni<WorkloadCertificateDocument> fetch = fetch();
-            if (refreshPeriod.compareTo(timing.tickRetryMinPeriod()) >= 0) {
-                fetch = fetch.onFailure(failure -> !closed && retryable(failure)).retry()
-                        .withBackOff(timing.tickRetryDelay(), timing.tickRetryDelay()).atMost(1);
-            }
-            fetch.subscribe().with(document -> fetching.set(false), failure -> fetching.set(false));
+            // a failed fetch is retried until one succeeds, so the recovery does not wait for the next period; the back-off
+            // never exceeds the period, so the retries are at least as frequent as the ticks they replace
+            Duration maxBackoff = timing.maxBackoff().compareTo(refreshPeriod) > 0 ? refreshPeriod : timing.maxBackoff();
+            Duration backoff = timing.backoff().compareTo(maxBackoff) > 0 ? maxBackoff : timing.backoff();
+            fetch()
+                    .onFailure(failure -> !closed && retryable(failure)).retry()
+                    .withBackOff(backoff, maxBackoff).indefinitely()
+                    .subscribe().with(document -> fetching.set(false), failure -> fetching.set(false));
         }
 
         private Uni<WorkloadCertificateDocument> fetch() {
@@ -124,6 +129,11 @@ interface X509SvidCachingClient {
             }
             X509Certificate leaf = document.certificateChain().chain().getFirst();
             current = new Current(document, leaf.getNotAfter().toInstant());
+            if (closed) {
+                // closed while this fetch completed, a closed client must not hand out a document
+                current = null;
+                return;
+            }
             LOG.debugf("The X.509-SVID %s is valid until %s", document.subject(), leaf.getNotAfter());
             warnAboutRefreshPeriod(leaf);
         }
@@ -164,12 +174,10 @@ interface X509SvidCachingClient {
             }
         }
 
-        record Timing(Duration startupTimeout, Duration startupBackoff, Duration startupMaxBackoff, Duration tickRetryDelay,
-                Duration tickRetryMinPeriod) {
+        // the back-off applies to the retries of the first fetch and of a failed refresh
+        record Timing(Duration startupTimeout, Duration backoff, Duration maxBackoff) {
 
-            // a failed tick is retried once when the next tick is far away, with a short period the next tick is the retry
-            static final Timing DEFAULT = new Timing(Duration.ofMinutes(1), Duration.ofSeconds(1), Duration.ofSeconds(30),
-                    Duration.ofSeconds(10), Duration.ofMinutes(1));
+            static final Timing DEFAULT = new Timing(Duration.ofMinutes(1), Duration.ofSeconds(1), Duration.ofSeconds(30));
         }
 
         private record Current(WorkloadCertificateDocument document, Instant notAfter, AtomicBoolean expiryWarned) {

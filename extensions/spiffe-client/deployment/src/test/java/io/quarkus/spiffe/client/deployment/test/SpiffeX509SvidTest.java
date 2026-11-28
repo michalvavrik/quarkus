@@ -45,7 +45,8 @@ class SpiffeX509SvidTest {
 
     @RegisterExtension
     static final QuarkusExtensionTest CONFIG = new QuarkusExtensionTest()
-            .overrideRuntimeConfigKey("quarkus.spiffe-client.endpoint-socket", "${x509.quarkus.spiffe-client.endpoint-socket}");
+            .overrideRuntimeConfigKey("quarkus.spiffe-client.endpoint-socket", "${x509.quarkus.spiffe-client.endpoint-socket}")
+            .overrideRuntimeConfigKey("quarkus.spiffe-client.request-timeout", "2s");
 
     @Inject
     Vertx vertx;
@@ -122,6 +123,13 @@ class SpiffeX509SvidTest {
     @Test
     void getWorkloadCertificateServerUnavailable() {
         setMode("UNAVAILABLE");
+        assertThatThrownBy(this::fetchCert).hasCauseInstanceOf(SpiffeConnectionException.class);
+    }
+
+    @Test
+    void getWorkloadCertificateStalledStream() {
+        // the agent accepts the stream and never answers, the request timeout ends the wait
+        setMode("STALLED");
         assertThatThrownBy(this::fetchCert).hasCauseInstanceOf(SpiffeConnectionException.class);
     }
 
