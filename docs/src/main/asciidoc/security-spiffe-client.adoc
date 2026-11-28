@@ -207,6 +207,10 @@ quarkus.rest-client.inventory.tls-configuration-name=inventory
 The REST client presents the X.509-SVID of the workload and accepts the server only when it presents an X.509-SVID with the SPIFFE ID `spiffe://example.org/inventory`.
 Hostname verification does not apply, because the SPIFFE ID identifies the server.
 
+IMPORTANT: Always declare the `spiffeId` of the server in a TLS configuration that a client uses.
+Without `spiffeId`, the client accepts every workload of the trust domain as the server.
+A workload of the trust domain that receives the connection can then impersonate the server.
+
 === HTTP server
 
 The HTTP server can also present the X.509-SVID and authorize the client workloads.
@@ -236,8 +240,19 @@ quarkus.spiffe-client.x509-svid.refresh-period=1m
 ----
 
 The application waits for the first X.509-SVID at startup and fails to start when it gets none within a minute.
+The TLS registry starts after the first X.509-SVID arrived, so extensions that connect at startup, such as OIDC, can already use the TLS configuration.
+
+A fetch fails when the Workload API does not answer within `quarkus.spiffe-client.request-timeout`.
+A failed fetch is retried until one succeeds.
+The delay between the retries grows from one second to thirty seconds and never exceeds the refresh period.
 When the X.509-SVID expires before a new one is fetched, or when the Workload API stops issuing an X.509-SVID to the workload, new TLS handshakes fail until a new X.509-SVID arrives.
 Connections that are already established stay open.
+
+A server that uses the TLS configuration does not resume TLS sessions.
+Every connection of a client is a full TLS handshake, which validates the X.509-SVID that the client has at that time.
+A client that uses the TLS configuration can resume a TLS session with a server that supports it.
+The client then validates the X.509-SVID that the server presented when the session was created.
+When that X.509-SVID has expired or is no longer trusted, the connection fails, and the next connection is a full TLS handshake.
 
 === TLS configuration properties
 
@@ -258,6 +273,8 @@ The following settings are known to be unsupported.
 * `quarkus.tls.<name>.hostname-verification-algorithm`
 * `quarkus.tls.<name>.protocols` with a version older than TLS 1.3
 * SSL engines other than the JDK SSL engine.
+
+The application fails to start when the TLS configuration has a certificate revocation list, uses the OpenSSL engine, or enables a protocol other than `TLSv1.3`.
 
 These TLS configurations have no raw key store or trust store, so extensions that read them are not supported.
 The Pulsar client is currently not supported either.
