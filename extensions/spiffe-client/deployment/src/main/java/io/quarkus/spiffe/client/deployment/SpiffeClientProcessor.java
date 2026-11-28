@@ -25,8 +25,6 @@ import org.jboss.jandex.IndexView;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
 import io.quarkus.arc.deployment.GeneratedBeanBuildItem;
 import io.quarkus.arc.deployment.GeneratedBeanGizmo2Adaptor;
-import io.quarkus.arc.deployment.SyntheticBeansRuntimeInitBuildItem;
-import io.quarkus.arc.runtime.BeanContainer;
 import io.quarkus.builder.item.MultiBuildItem;
 import io.quarkus.core.Phase;
 import io.quarkus.core.deployment.service.ServiceRegistrar;
@@ -48,7 +46,6 @@ import io.quarkus.spiffe.client.runtime.internal.SpiffeClientConfig;
 import io.quarkus.spiffe.client.runtime.internal.SpiffeValidator;
 import io.quarkus.spiffe.client.runtime.internal.tls.SpiffeTlsStoreProvider;
 import io.quarkus.spiffe.svid.x509.X509Svid;
-import io.quarkus.spiffe.svid.x509.X509SvidClient;
 import io.quarkus.tls.TlsConfigurationRegistry;
 import io.smallrye.common.annotation.Identifier;
 import io.vertx.core.Vertx;
@@ -122,27 +119,42 @@ final class SpiffeClientProcessor {
     }
 
     @BuildStep(onlyIf = SpiffeClientEnabled.class)
-    ServiceStartBuildItem initializeTlsConfigurations(List<X509SvidDeclarationBuildItem> declarations,
+    void fetchX509Svid(List<X509SvidDeclarationBuildItem> declarations, ServiceRegistrar serviceRegistrar) {
+        if (declarations.isEmpty()) {
+            return;
+        }
+        Set<String> tlsConfigurationNames = tlsConfigurationNames(declarations);
+        serviceRegistrar
+                .forService("io.quarkus.spiffe.client.fetch-x509-svid")
+                .atPhase(Phase.INFRASTRUCTURE)
+                .require(Vertx.class)
+                .require(SpiffeClientConfig.class)
+                // every consumer of the TLS registry starts after it, so none of them gets a TLS configuration that has
+                // no X.509-SVID yet
+                .before(TlsConfigurationRegistry.class)
+                .onStartAsync((ctx, vertx, config) -> SpiffeTlsStoreProvider.start(vertx, config, ctx::onStop,
+                        ctx::startComplete, ctx::startFailed, tlsConfigurationNames));
+    }
+
+    @BuildStep(onlyIf = SpiffeClientEnabled.class)
+    ServiceStartBuildItem validateTlsConfigurations(List<X509SvidDeclarationBuildItem> declarations,
             ServiceRegistrar serviceRegistrar) {
         if (declarations.isEmpty()) {
             return null;
         }
-        Set<String> tlsConfigurationNames = declarations.stream().map(declaration -> declaration.tlsConfigurationName)
-                .collect(Collectors.toUnmodifiableSet());
+        Set<String> tlsConfigurationNames = tlsConfigurationNames(declarations);
         serviceRegistrar
-                .forService("io.quarkus.spiffe.client.initialize-tls-configurations")
-                .atPhase(Phase.DATA)
-                .require(Vertx.class)
-                .require(SpiffeClientConfig.class)
-                .require(BeanContainer.class)
+                .forService("io.quarkus.spiffe.client.validate-tls-configurations")
+                .atPhase(Phase.INFRASTRUCTURE)
                 .require(TlsConfigurationRegistry.class)
-                // the first fetch instantiates the SpiffeClientImpl bean, which injects the runtime-init Vertx bean
-                .afterBuildItem(SyntheticBeansRuntimeInitBuildItem.class)
                 .before("io.quarkus.arc.startup-event")
-                .onStartAsync((ctx, vertx, config, beanContainer, registry) -> SpiffeTlsStoreProvider.start(vertx,
-                        config.x509Svid().refreshPeriod(), ctx::onStop, i -> ctx.startComplete(), ctx::startFailed,
-                        beanContainer.beanInstance(X509SvidClient.class), registry, tlsConfigurationNames));
+                .onStart((ctx, registry) -> SpiffeTlsStoreProvider.validate(registry, tlsConfigurationNames));
         return new ServiceStartBuildItem(FEATURE);
+    }
+
+    private static Set<String> tlsConfigurationNames(List<X509SvidDeclarationBuildItem> declarations) {
+        return declarations.stream().map(declaration -> declaration.tlsConfigurationName)
+                .collect(Collectors.toUnmodifiableSet());
     }
 
     /**
