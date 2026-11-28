@@ -62,21 +62,25 @@ final class SpiffeTrustManager extends X509ExtendedTrustManager implements Trust
         this.spiffeId = spiffeId;
     }
 
+    // the JSSE and Netty only call the methods that get the socket or the engine; without them the negotiated protocol
+    // version is unknown, so these two reject
     @Override
     public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-        validate(chain, Peer.CLIENT);
+        requireTls13(null, Peer.CLIENT);
     }
 
     @Override
     public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-        validate(chain, Peer.SERVER);
+        requireTls13(null, Peer.SERVER);
     }
 
     @Override
     public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket)
             throws CertificateException {
-        requireTls13(handshakeSession(socket), Peer.CLIENT);
+        SSLSession handshakeSession = handshakeSession(socket);
+        requireTls13(handshakeSession, Peer.CLIENT);
         validate(chain, Peer.CLIENT);
+        neverResume(handshakeSession);
     }
 
     @Override
@@ -89,8 +93,10 @@ final class SpiffeTrustManager extends X509ExtendedTrustManager implements Trust
     @Override
     public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine)
             throws CertificateException {
-        requireTls13(engine.getHandshakeSession(), Peer.CLIENT);
+        SSLSession handshakeSession = engine.getHandshakeSession();
+        requireTls13(handshakeSession, Peer.CLIENT);
         validate(chain, Peer.CLIENT);
+        neverResume(handshakeSession);
     }
 
     @Override
@@ -100,14 +106,16 @@ final class SpiffeTrustManager extends X509ExtendedTrustManager implements Trust
         validate(chain, Peer.SERVER);
     }
 
+    // a resumed handshake calls no manager, Netty calls the resume methods instead with the peer chain of the session;
+    // that chain may have expired or lost its authorization since the session was created
     @Override
     public void resumeClientTrusted(X509Certificate[] chain, SSLEngine engine) throws CertificateException {
-        requireWorkloadCertificate(engine, Peer.CLIENT);
+        validateResumed(chain, engine, Peer.CLIENT);
     }
 
     @Override
     public void resumeServerTrusted(X509Certificate[] chain, SSLEngine engine) throws CertificateException {
-        requireWorkloadCertificate(engine, Peer.SERVER);
+        validateResumed(chain, engine, Peer.SERVER);
     }
 
     @Override
@@ -185,12 +193,19 @@ final class SpiffeTrustManager extends X509ExtendedTrustManager implements Trust
                 peer.description, peerSpiffeId);
     }
 
-    // a resumed handshake calls no manager, Netty calls the resume methods instead
-    // the peer chain is not validated again, a JSSE client would offer a refused session again until it times out
-    private void requireWorkloadCertificate(SSLEngine engine, Peer peer) throws CertificateException {
-        if (x509SvidCachingClient.getCurrentWorkloadCertificate() == null) {
+    // The server issues no session ticket for an invalidated session, so a client never resumes and every connection
+    // validates its current X.509-SVID. Refusing a resumed session instead does not work: the refusal comes after the
+    // handshake, so a JSSE client keeps its session and offers it again until the session times out.
+    private static void neverResume(SSLSession handshakeSession) {
+        handshakeSession.invalidate();
+    }
+
+    private void validateResumed(X509Certificate[] chain, SSLEngine engine, Peer peer) throws CertificateException {
+        try {
+            validate(chain, peer);
+        } catch (CertificateException e) {
             engine.getSession().invalidate(); // the next handshake is a full one
-            throw reject(peer, "no X.509-SVID is available, the session is not resumed", null);
+            throw e;
         }
     }
 
@@ -225,7 +240,7 @@ final class SpiffeTrustManager extends X509ExtendedTrustManager implements Trust
     // path; TLS 1.3 encrypts them and has no renegotiation and no legacy key exchanges
     private void requireTls13(SSLSession handshakeSession, Peer peer) throws CertificateException {
         String protocol = handshakeSession == null ? null : handshakeSession.getProtocol();
-        if (!"TLSv1.3".equals(protocol)) {
+        if (!SpiffeTlsStoreProvider.TLS_1_3.equals(protocol)) {
             throw reject(peer, protocol == null ? "the negotiated protocol version is unknown, TLS 1.3 is required"
                     : "the connection negotiated " + protocol + ", TLS 1.3 is required", null);
         }

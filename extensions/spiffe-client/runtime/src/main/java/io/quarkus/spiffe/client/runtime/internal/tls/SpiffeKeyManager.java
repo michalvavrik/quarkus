@@ -15,6 +15,8 @@ import java.util.function.Function;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.X509ExtendedKeyManager;
 
 import org.jboss.logging.Logger;
@@ -46,12 +48,14 @@ final class SpiffeKeyManager extends X509ExtendedKeyManager implements KeyCertOp
 
     @Override
     public String chooseClientAlias(String[] keyTypes, Principal[] issuers, Socket socket) {
-        return chooseAlias(keyTypes);
+        return isTls13(socket instanceof SSLSocket sslSocket ? sslSocket.getHandshakeSession() : null)
+                ? chooseAlias(keyTypes)
+                : null;
     }
 
     @Override
     public String chooseEngineClientAlias(String[] keyTypes, Principal[] issuers, SSLEngine engine) {
-        return chooseAlias(keyTypes);
+        return isTls13(engine == null ? null : engine.getHandshakeSession()) ? chooseAlias(keyTypes) : null;
     }
 
     @Override
@@ -61,12 +65,14 @@ final class SpiffeKeyManager extends X509ExtendedKeyManager implements KeyCertOp
 
     @Override
     public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
-        return chooseAlias(keyType);
+        return isTls13(socket instanceof SSLSocket sslSocket ? sslSocket.getHandshakeSession() : null)
+                ? chooseAlias(keyType)
+                : null;
     }
 
     @Override
     public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine) {
-        return chooseAlias(keyType);
+        return isTls13(engine == null ? null : engine.getHandshakeSession()) ? chooseAlias(keyType) : null;
     }
 
     @Override
@@ -101,6 +107,18 @@ final class SpiffeKeyManager extends X509ExtendedKeyManager implements KeyCertOp
     @Override
     public String toString() {
         return "SpiffeKeyManager[" + tlsConfigurationName + "]";
+    }
+
+    // TLS 1.3 only: TLS 1.2 sends the certificates in clear, and the server sends its certificate before any trust
+    // manager runs, so the X.509-SVID is not presented at all
+    private boolean isTls13(SSLSession handshakeSession) {
+        String protocol = handshakeSession == null ? null : handshakeSession.getProtocol();
+        if (SpiffeTlsStoreProvider.TLS_1_3.equals(protocol)) {
+            return true;
+        }
+        LOG.debugf("The TLS configuration '%s' presents the X.509-SVID over TLS 1.3 only, the handshake negotiated %s",
+                tlsConfigurationName, protocol);
+        return false;
     }
 
     private String[] aliases(String keyType) {
