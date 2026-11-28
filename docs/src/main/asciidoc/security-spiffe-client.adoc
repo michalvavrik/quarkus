@@ -243,8 +243,9 @@ The application waits for the first X.509-SVID at startup and fails to start whe
 The TLS registry starts after the first X.509-SVID arrived, so extensions that connect at startup, such as OIDC, can already use the TLS configuration.
 
 A fetch fails when the Workload API does not answer within `quarkus.spiffe-client.request-timeout`.
-A failed fetch is retried until one succeeds.
+A failed fetch is retried for up to a minute.
 The delay between the retries grows from one second to thirty seconds and never exceeds the refresh period.
+After that minute, the next refresh period is the retry.
 When the X.509-SVID expires before a new one is fetched, or when the Workload API stops issuing an X.509-SVID to the workload, new TLS handshakes fail until a new X.509-SVID arrives.
 Connections that are already established stay open.
 

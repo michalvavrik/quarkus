@@ -3,20 +3,13 @@ package io.quarkus.spiffe.client.deployment.test;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.io.IOException;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
-
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLSocket;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 
 import jakarta.inject.Inject;
 
@@ -123,15 +116,15 @@ class SpiffeX509SvidTlsRegistryTest {
         // Vert.x options enable TLS 1.2 unless they come from the registry
         HttpServer server = vertx.createHttpServer(new HttpServerOptions()
                 .setSsl(true)
-                .setKeyCertOptions(serverConfiguration.getKeyStoreOptions())
-                .setTrustOptions(serverConfiguration.getTrustStoreOptions())
-                .setClientAuth(ClientAuth.REQUIRED))
-                .requestHandler(request -> request.response().end());
+                .setKeyCertOptions(serverConfiguration.getKeyStoreOptions()))
+                .requestHandler(request -> request.response().end("presented"));
         server.listen(0, "localhost").await(TIMEOUT);
         try {
-            // TLS 1.2 sends the server certificate in clear, before the client has to authenticate
-            assertThat(certificatesPresentedTo(server.actualPort(), "TLSv1.2")).isEmpty();
-            assertThat(certificatesPresentedTo(server.actualPort(), "TLSv1.3")).hasSize(1);
+            // the client trusts any certificate and the server asks for none, so a handshake only fails when the
+            // server presents no certificate; TLS 1.2 would send it in clear
+            assertThat(get(trustingAnyServer("TLSv1.3"), server.actualPort())).isEqualTo("presented");
+            assertThatThrownBy(() -> get(trustingAnyServer("TLSv1.2"), server.actualPort()))
+                    .hasStackTraceContaining("handshake_failure");
         } finally {
             server.close().await(TIMEOUT);
         }
@@ -160,51 +153,28 @@ class SpiffeX509SvidTlsRegistryTest {
         }
     }
 
-    // the handshake of a client that has no certificate and records what the server presents
-    private static List<X509Certificate> certificatesPresentedTo(int port, String protocol) throws Exception {
-        List<X509Certificate> presented = new CopyOnWriteArrayList<>();
-        SSLContext context = SSLContext.getInstance("TLS");
-        context.init(null, new TrustManager[] { new X509TrustManager() {
-            @Override
-            public void checkClientTrusted(X509Certificate[] chain, String authType) {
-            }
-
-            @Override
-            public void checkServerTrusted(X509Certificate[] chain, String authType) {
-                presented.add(chain[0]);
-            }
-
-            @Override
-            public X509Certificate[] getAcceptedIssuers() {
-                return new X509Certificate[0];
-            }
-        } }, null);
-        try (SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket("localhost", port)) {
-            socket.setEnabledProtocols(new String[] { protocol });
-            socket.setSoTimeout((int) TIMEOUT.toMillis());
-            socket.startHandshake();
-            // TLS 1.3 reports the refusal of a client without a certificate on the first read
-            socket.getInputStream().read();
-        } catch (IOException expected) {
-            // no server completes this handshake, the client has no X.509-SVID
-        }
-        return presented;
-    }
-
     private static String pem(String type, byte[] der) {
         return "-----BEGIN " + type + "-----\n" + Base64.getMimeEncoder(64, new byte[] { '\n' }).encodeToString(der)
                 + "\n-----END " + type + "-----\n";
     }
 
-    private String get(TlsConfiguration configuration, int port) throws Exception {
-        return get(configuration, port, new HttpClientOptions());
+    private static HttpClientOptions trustingAnyServer(String protocol) {
+        return new HttpClientOptions()
+                .setSsl(true)
+                .setTrustAll(true)
+                .setVerifyHost(false)
+                .setEnabledSecureTransportProtocols(Set.of(protocol));
     }
 
-    private String get(TlsConfiguration configuration, int port, HttpClientOptions options) throws Exception {
-        HttpClient client = vertx.createHttpClient(options
+    private String get(TlsConfiguration configuration, int port) throws Exception {
+        return get(new HttpClientOptions()
                 .setSsl(true)
                 .setKeyCertOptions(configuration.getKeyStoreOptions())
-                .setTrustOptions(configuration.getTrustStoreOptions()));
+                .setTrustOptions(configuration.getTrustStoreOptions()), port);
+    }
+
+    private String get(HttpClientOptions options, int port) throws Exception {
+        HttpClient client = vertx.createHttpClient(options);
         try {
             return client.request(HttpMethod.GET, port, "localhost", "/")
                     .compose(request -> request.send())

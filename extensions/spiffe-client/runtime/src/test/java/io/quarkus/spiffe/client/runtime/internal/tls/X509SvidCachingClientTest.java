@@ -41,7 +41,7 @@ class X509SvidCachingClientTest {
 
     private static final String SPIFFE_ID = "spiffe://test.quarkus.io/workload";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
-    // startup gives up after two seconds, a failed fetch is retried after 100 to 200 milliseconds
+    // a failed fetch is retried for two seconds, with a delay that grows from 100 to 200 milliseconds
     private static final Timing FAST = new Timing(Duration.ofSeconds(2), Duration.ofMillis(100), Duration.ofMillis(200));
 
     private static Vertx vertx;
@@ -128,7 +128,7 @@ class X509SvidCachingClientTest {
     }
 
     @Test
-    void failedRefreshIsRetriedUntilItSucceeds() {
+    void failedRefreshIsRetriedBeforeTheNextTick() {
         StubClient agent = new StubClient(document(leaf));
         Instant started = Instant.now();
         client = start(agent, FAST, Duration.ofSeconds(2));
@@ -142,9 +142,26 @@ class X509SvidCachingClientTest {
     }
 
     @Test
+    void retriesOfAFailedRefreshStopAfterTheRetryTimeout() {
+        Timing shortRetry = new Timing(Duration.ofMillis(300), Duration.ofMillis(100), Duration.ofMillis(100));
+        StubClient agent = new StubClient(document(leaf));
+        client = start(agent, shortRetry, Duration.ofSeconds(2));
+        agent.failuresLeft = Integer.MAX_VALUE;
+        // the tick at two seconds fails and is retried for 300 milliseconds
+        await().atMost(TIMEOUT).until(() -> agent.fetches.get() >= 2);
+        await().pollDelay(Duration.ofMillis(700)).until(() -> true);
+        int fetches = agent.fetches.get();
+        assertThat(fetches).isGreaterThanOrEqualTo(3);
+        // then nothing is fetched until the tick at four seconds
+        await().pollDelay(Duration.ofMillis(800)).until(() -> true);
+        assertThat(agent.fetches).hasValue(fetches);
+        await().atMost(TIMEOUT).until(() -> agent.fetches.get() > fetches);
+    }
+
+    @Test
     void backoffNeverExceedsTheRefreshPeriod() {
         // with this back-off alone, the retry would come thirty seconds after the failed tick
-        Timing slowRetry = new Timing(FAST.startupTimeout(), Duration.ofSeconds(30), Duration.ofSeconds(30));
+        Timing slowRetry = new Timing(FAST.retryTimeout(), Duration.ofSeconds(30), Duration.ofSeconds(30));
         StubClient agent = new StubClient(document(leaf));
         client = start(agent, slowRetry, Duration.ofMillis(300));
         agent.document = document(rotatedLeaf);

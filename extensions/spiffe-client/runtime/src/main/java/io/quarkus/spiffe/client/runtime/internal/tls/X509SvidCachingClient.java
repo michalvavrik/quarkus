@@ -45,7 +45,7 @@ interface X509SvidCachingClient {
             this.timing = timing;
         }
 
-        // completes once the first document is in place, fails when none was obtained within the startup timeout
+        // completes once the first document is in place, fails when none was obtained within the retry timeout
         void initialize(Vertx vertx, Duration refreshPeriod, Consumer<Runnable> onStop, Consumer<Throwable> onFailure,
                 Consumer<WorkloadCertificateDocument> onComplete) {
             // the Vert.x timer works in milliseconds, in prod it should be longer, but millis are good for testing
@@ -57,9 +57,9 @@ interface X509SvidCachingClient {
             fetch()
                     .onFailure(X509SvidCachingClientImpl::retryable).retry()
                     .withBackOff(timing.backoff(), timing.maxBackoff())
-                    .expireIn(timing.startupTimeout().toMillis())
+                    .expireIn(timing.retryTimeout().toMillis())
                     .onFailure().transform(failure -> new SpiffeConnectionException(retryable(failure)
-                            ? "No X.509-SVID was obtained from the Workload API within " + timing.startupTimeout()
+                            ? "No X.509-SVID was obtained from the Workload API within " + timing.retryTimeout()
                             : "The Workload API at 'quarkus.spiffe-client.endpoint-socket' rejected the X.509-SVID request,"
                                     + " retrying cannot fix it",
                             failure))
@@ -100,13 +100,14 @@ interface X509SvidCachingClient {
             if (closed || !fetching.compareAndSet(false, true)) {
                 return;
             }
-            // a failed fetch is retried until one succeeds, so the recovery does not wait for the next period; the back-off
-            // never exceeds the period, so the retries are at least as frequent as the ticks they replace
+            // a failed fetch is retried for a limited time, so the recovery from a short failure does not wait for the next
+            // period; after that the next tick is the retry. The back-off never exceeds the period, so the retries are at
+            // least as frequent as the ticks they replace.
             Duration maxBackoff = timing.maxBackoff().compareTo(refreshPeriod) > 0 ? refreshPeriod : timing.maxBackoff();
             Duration backoff = timing.backoff().compareTo(maxBackoff) > 0 ? maxBackoff : timing.backoff();
             fetch()
                     .onFailure(failure -> !closed && retryable(failure)).retry()
-                    .withBackOff(backoff, maxBackoff).indefinitely()
+                    .withBackOff(backoff, maxBackoff).expireIn(timing.retryTimeout().toMillis())
                     .subscribe().with(document -> fetching.set(false), failure -> fetching.set(false));
         }
 
@@ -174,8 +175,9 @@ interface X509SvidCachingClient {
             }
         }
 
-        // the back-off applies to the retries of the first fetch and of a failed refresh
-        record Timing(Duration startupTimeout, Duration backoff, Duration maxBackoff) {
+        // how the first fetch and a failed refresh are retried: for how long, and with which growing delay; the
+        // application fails to start after the timeout, a refresh leaves the retry to the next tick
+        record Timing(Duration retryTimeout, Duration backoff, Duration maxBackoff) {
 
             static final Timing DEFAULT = new Timing(Duration.ofMinutes(1), Duration.ofSeconds(1), Duration.ofSeconds(30));
         }

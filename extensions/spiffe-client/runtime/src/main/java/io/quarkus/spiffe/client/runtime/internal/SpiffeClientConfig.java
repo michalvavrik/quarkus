@@ -64,9 +64,9 @@ public interface SpiffeClientConfig {
          * SVID lifetime, one hour by default in SPIRE. A quarter of the lifetime still guarantees a fetch after the
          * rotation, so a period above a quarter of the lifetime of the fetched SVID is reported with a warning.
          * <p>
-         * A failed fetch is retried until one succeeds. The delay between the retries grows from one second to thirty
-         * seconds and never exceeds the period. The current SVID stays in use until it expires or until the Workload API
-         * denies the workload.
+         * A failed fetch is retried for up to a minute. The delay between the retries grows from one second to thirty
+         * seconds and never exceeds the period. After that minute, the next period is the retry. The current SVID stays in
+         * use until it expires or until the Workload API denies the workload.
          */
         @WithDefault("5m")
         Duration refreshPeriod();

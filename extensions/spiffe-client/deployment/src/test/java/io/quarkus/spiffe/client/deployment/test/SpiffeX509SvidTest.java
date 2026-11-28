@@ -29,6 +29,7 @@ import io.quarkus.spiffe.client.SpiffeAuthorizationException;
 import io.quarkus.spiffe.client.SpiffeClient;
 import io.quarkus.spiffe.client.SpiffeConnectionException;
 import io.quarkus.spiffe.svid.x509.WorkloadCertificateDocument;
+import io.quarkus.spiffe.svid.x509.X509SvidClient;
 import io.quarkus.test.QuarkusExtensionTest;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.smallrye.config.Config;
@@ -54,9 +55,17 @@ class SpiffeX509SvidTest {
     @Inject
     SpiffeClient spiffeClient;
 
+    @Inject
+    X509SvidClient x509SvidClient;
+
     @AfterEach
     void resetMode() {
         setMode("HEALTHY");
+    }
+
+    @Test
+    void x509SvidClientBeanFetchesTheWorkloadCertificate() {
+        assertThat(x509SvidClient.getWorkloadCertificate().await().atMost(TIMEOUT).subject()).isEqualTo(DEFAULT_SPIFFE_ID);
     }
 
     @Test

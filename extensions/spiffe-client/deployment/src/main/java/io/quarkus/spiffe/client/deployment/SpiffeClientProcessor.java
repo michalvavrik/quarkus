@@ -1,6 +1,5 @@
 package io.quarkus.spiffe.client.deployment;
 
-import static io.quarkus.arc.processor.DotNames.APPLICATION_SCOPED;
 import static io.quarkus.spiffe.svid.x509.X509Svid.SAME_TRUST_DOMAIN;
 
 import java.nio.charset.StandardCharsets;
@@ -17,14 +16,15 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
+import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Singleton;
 
 import org.jboss.jandex.AnnotationInstance;
 import org.jboss.jandex.IndexView;
 
-import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
 import io.quarkus.arc.deployment.GeneratedBeanBuildItem;
 import io.quarkus.arc.deployment.GeneratedBeanGizmo2Adaptor;
+import io.quarkus.arc.deployment.SyntheticBeanBuildItem;
 import io.quarkus.builder.item.MultiBuildItem;
 import io.quarkus.core.Phase;
 import io.quarkus.core.deployment.service.ServiceRegistrar;
@@ -41,18 +41,21 @@ import io.quarkus.gizmo2.Const;
 import io.quarkus.gizmo2.Gizmo;
 import io.quarkus.gizmo2.desc.ConstructorDesc;
 import io.quarkus.runtime.configuration.ConfigurationException;
+import io.quarkus.spiffe.client.SpiffeClient;
 import io.quarkus.spiffe.client.SpiffeConnectionException;
 import io.quarkus.spiffe.client.runtime.internal.SpiffeClientConfig;
+import io.quarkus.spiffe.client.runtime.internal.SpiffeClientImpl;
 import io.quarkus.spiffe.client.runtime.internal.SpiffeValidator;
 import io.quarkus.spiffe.client.runtime.internal.tls.SpiffeTlsStoreProvider;
+import io.quarkus.spiffe.svid.jwt.JwtSvidClient;
 import io.quarkus.spiffe.svid.x509.X509Svid;
+import io.quarkus.spiffe.svid.x509.X509SvidClient;
 import io.quarkus.tls.TlsConfigurationRegistry;
 import io.smallrye.common.annotation.Identifier;
 import io.vertx.core.Vertx;
 
 final class SpiffeClientProcessor {
 
-    private static final String CLIENT_IMPL_CLASS = "io.quarkus.spiffe.client.runtime.internal.SpiffeClientImpl";
     // TlsConfig.DEFAULT_NAME and TlsConfig.JAVA_NET_SSL_TLS_CONFIGURATION_NAME of the TLS registry runtime
     private static final Set<String> RESERVED_TLS_CONFIGURATION_NAMES = Set.of("<default>", "javax.net.ssl");
     static final String FEATURE = "spiffe-client";
@@ -60,15 +63,6 @@ final class SpiffeClientProcessor {
     @BuildStep
     FeatureBuildItem feature() {
         return new FeatureBuildItem(FEATURE);
-    }
-
-    @BuildStep(onlyIf = SpiffeClientEnabled.class)
-    AdditionalBeanBuildItem registerClientAsCdiBean() {
-        return AdditionalBeanBuildItem.builder()
-                .addBeanClass(CLIENT_IMPL_CLASS)
-                .setDefaultScope(APPLICATION_SCOPED)
-                .setUnremovable()
-                .build();
     }
 
     @BuildStep(onlyIf = SpiffeClientEnabled.class)
@@ -118,6 +112,41 @@ final class SpiffeClientProcessor {
         return declarations;
     }
 
+    // The services below start in this order, all of them in the INFRASTRUCTURE phase:
+    //
+    // 1. SpiffeClient: the Workload API client, which is also the CDI bean.
+    // 2. io.quarkus.spiffe.client.fetch-x509-svid: requires 1 and fetches the first X.509-SVID with it.
+    // 3. TlsConfigurationRegistry, from the TLS registry extension: 2 declares itself before it. It creates the TLS
+    //    configurations from the store provider beans generated below, so every consumer of the TLS registry already
+    //    finds an X.509-SVID.
+    // 4. io.quarkus.spiffe.client.validate-tls-configurations: requires 3 and checks its TLS configurations.
+    //
+    // Services 2 and 4 only exist when a class declares @X509Svid.
+
+    @BuildStep(onlyIf = SpiffeClientEnabled.class)
+    SyntheticBeanBuildItem createSpiffeClient(ServiceRegistrar serviceRegistrar) {
+        serviceRegistrar
+                .forService(SpiffeClient.class)
+                .atPhase(Phase.INFRASTRUCTURE)
+                .require(Vertx.class)
+                .require(SpiffeClientConfig.class)
+                .onStart((ctx, vertx, config) -> {
+                    SpiffeClientImpl spiffeClient = new SpiffeClientImpl(config, vertx);
+                    ctx.onStop(spiffeClient::close);
+                    return spiffeClient;
+                });
+        // The bean comes from the build step that registers the service on purpose: that is what makes the initialization
+        // of the runtime-init synthetic beans wait for the service. OIDC waits for these beans before it asks the client
+        // for a JWT-SVID. With the bean in another build step, only the startup event would wait for the service.
+        return SyntheticBeanBuildItem.configure(SpiffeClient.class)
+                .types(JwtSvidClient.class, X509SvidClient.class)
+                .serviceValue(SpiffeClient.class)
+                .scope(ApplicationScoped.class)
+                .unremovable()
+                .setRuntimeInit()
+                .done();
+    }
+
     @BuildStep(onlyIf = SpiffeClientEnabled.class)
     void fetchX509Svid(List<X509SvidDeclarationBuildItem> declarations, ServiceRegistrar serviceRegistrar) {
         if (declarations.isEmpty()) {
@@ -129,11 +158,12 @@ final class SpiffeClientProcessor {
                 .atPhase(Phase.INFRASTRUCTURE)
                 .require(Vertx.class)
                 .require(SpiffeClientConfig.class)
-                // every consumer of the TLS registry starts after it, so none of them gets a TLS configuration that has
-                // no X.509-SVID yet
+                .require(SpiffeClient.class)
+                // the TLS registry only starts once this service has the first X.509-SVID
                 .before(TlsConfigurationRegistry.class)
-                .onStartAsync((ctx, vertx, config) -> SpiffeTlsStoreProvider.start(vertx, config, ctx::onStop,
-                        ctx::startComplete, ctx::startFailed, tlsConfigurationNames));
+                .onStartAsync((ctx, vertx, config, spiffeClient) -> SpiffeTlsStoreProvider.start(vertx,
+                        config.x509Svid().refreshPeriod(), ctx::onStop, ctx::startComplete, ctx::startFailed, spiffeClient,
+                        tlsConfigurationNames));
     }
 
     @BuildStep(onlyIf = SpiffeClientEnabled.class)
