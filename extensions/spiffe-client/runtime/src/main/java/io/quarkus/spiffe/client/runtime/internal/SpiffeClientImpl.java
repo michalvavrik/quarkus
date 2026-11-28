@@ -51,7 +51,7 @@ import io.vertx.grpc.client.InvalidStatusException;
 import io.vertx.grpc.common.GrpcStatus;
 import io.vertx.grpc.common.ServiceName;
 
-final class SpiffeClientImpl implements SpiffeClient {
+public final class SpiffeClientImpl implements SpiffeClient {
 
     private static final Base64.Encoder PEM_ENCODER = Base64.getMimeEncoder(64, new byte[] { '\n' });
     private static final ServiceName SERVICE_NAME = ServiceName.create("SpiffeWorkloadAPI");
@@ -65,7 +65,7 @@ final class SpiffeClientImpl implements SpiffeClient {
     private final Set<String> defaultAudiences;
     private final long requestTimeoutMs;
 
-    SpiffeClientImpl(SpiffeClientConfig config, Vertx vertx) {
+    public SpiffeClientImpl(SpiffeClientConfig config, Vertx vertx) {
         URI endpointSocket = config.endpointSocket().orElseThrow(() -> new ConfigurationException(
                 "The 'quarkus.spiffe-client.endpoint-socket' configuration property is not set"
                         + " and the 'SPIFFE_ENDPOINT_SOCKET' environment variable is not defined"));
@@ -98,6 +98,8 @@ final class SpiffeClientImpl implements SpiffeClient {
                     grpcRequest.serviceName(SERVICE_NAME);
                     grpcRequest.methodName(FETCH_X509_SVID_METHOD);
                     grpcRequest.headers().set(SECURITY_HEADER_KEY, SECURITY_HEADER_VALUE);
+                    // the agent may keep the stream open without an answer, for example while it cannot mint the SVID
+                    grpcRequest.idleTimeout(requestTimeoutMs);
 
                     grpcRequest.send(payload)
                             .onFailure(t -> emitter.fail(
@@ -164,7 +166,7 @@ final class SpiffeClientImpl implements SpiffeClient {
     }
 
     @PreDestroy
-    void close() {
+    public void close() {
         client.close();
     }
 
