@@ -46,6 +46,8 @@ quarkus.spiffe-client.endpoint-socket=unix:///run/spire/sockets/agent.sock
 
 If `quarkus.spiffe-client.endpoint-socket` is not set, the extension falls back to the standard `SPIFFE_ENDPOINT_SOCKET` environment variable as defined by the https://spiffe.io/docs/latest/spiffe-specs/spiffe_workload_endpoint/#4-locating-the-endpoint[SPIFFE Workload Endpoint specification].
 This environment variable is typically set by the SPIRE Agent for workloads it manages.
+The application fails to start when neither of them is set.
+If the application does not use the SPIFFE client, remove the extension or set the build-time property `quarkus.spiffe-client.enabled` to `false`.
 
 The URI must use one of the following schemes, as defined by the https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE_Workload_Endpoint.md[SPIFFE Workload Endpoint] specification:
 

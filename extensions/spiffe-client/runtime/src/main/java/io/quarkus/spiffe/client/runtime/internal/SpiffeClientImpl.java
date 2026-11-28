@@ -59,13 +59,18 @@ public final class SpiffeClientImpl implements SpiffeClient {
     private static final String SECURITY_HEADER_VALUE = "true";
 
     private final GrpcClient client;
-    // null without a configured endpoint: the client is created at startup, the endpoint is only required once it is used
     private final SocketAddress server;
     private final Set<String> defaultAudiences;
     private final long requestTimeoutMs;
 
     public SpiffeClientImpl(SpiffeClientConfig config, Vertx vertx) {
-        this.server = config.endpointSocket().map(SpiffeClientImpl::toSocketAddress).orElse(null);
+        // the client is created at startup, so an application that has the extension but no endpoint does not start
+        URI endpointSocket = config.endpointSocket().orElseThrow(() -> new ConfigurationException(
+                "The 'quarkus.spiffe-client.endpoint-socket' configuration property is not set"
+                        + " and the 'SPIFFE_ENDPOINT_SOCKET' environment variable is not defined."
+                        + " An application that does not use the SPIFFE client can disable it with the build-time"
+                        + " property 'quarkus.spiffe-client.enabled=false'"));
+        this.server = toSocketAddress(endpointSocket);
         this.client = GrpcClient.client(vertx, new HttpClientOptions()
                 .setHttp2ClearTextUpgrade(false)
                 .setReadIdleTimeout(30)
@@ -85,7 +90,6 @@ public final class SpiffeClientImpl implements SpiffeClient {
 
     @Override
     public Uni<WorkloadCertificateDocument> getWorkloadCertificate() {
-        requireEndpointSocket();
         Buffer payload = Buffer.buffer(X509SVIDRequest.newBuilder().build().toByteArray());
 
         return Uni.createFrom().emitter(emitter -> client.request(server)
@@ -166,16 +170,7 @@ public final class SpiffeClientImpl implements SpiffeClient {
         client.close();
     }
 
-    private void requireEndpointSocket() {
-        if (server == null) {
-            throw new ConfigurationException(
-                    "The 'quarkus.spiffe-client.endpoint-socket' configuration property is not set"
-                            + " and the 'SPIFFE_ENDPOINT_SOCKET' environment variable is not defined");
-        }
-    }
-
     private Multi<WorkloadJsonWebToken> fetchWorkloadJsonWebTokens(Set<String> audiences) {
-        requireEndpointSocket();
         JWTSVIDRequest.Builder proto = JWTSVIDRequest.newBuilder();
         proto.addAllAudience(audiences);
         Buffer payload = Buffer.buffer(proto.build().toByteArray());
