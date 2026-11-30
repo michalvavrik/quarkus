@@ -211,6 +211,9 @@ public class OidcCommonUtils {
         boolean jwtKeyConfigured = jwtKeyPropsCount == 1;
         boolean jwtBearerOrSpiffe = creds.jwt().source() == Source.BEARER
                 || creds.jwt().source() == Source.SPIFFE_JWT;
+        // OIDC client can send the JWT bearer or SPIFFE JWT-SVID token as a JWT bearer grant assertion instead of
+        // using it as a client assertion, in which case the client can still be authenticated with a client secret or mTLS
+        boolean jwtBearerGrantAssertion = !isServerConfig && jwtBearerOrSpiffe && creds.jwt().assertion();
 
         if (jwtSecretConfigured && jwtKeyConfigured) {
             throw new ConfigurationException(
@@ -226,7 +229,7 @@ public class OidcCommonUtils {
                                     + " but '%1$scredentials' has both a client secret and a JWT key property set",
                             configPrefix));
         }
-        if (clientSecretConfigured && jwtBearerOrSpiffe) {
+        if (clientSecretConfigured && jwtBearerOrSpiffe && !jwtBearerGrantAssertion) {
             throw new ConfigurationException(
                     String.format(
                             "Only one of client secret or JWT bearer/SPIFFE authentication methods can be configured,"

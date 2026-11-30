@@ -235,7 +235,7 @@ public class OidcClientRecorder {
                     if (clientCredentials.clientSecretBasicAuthScheme() != null) {
                         context.request().putHeader(String.valueOf(HttpHeaders.AUTHORIZATION),
                                 clientCredentials.clientSecretBasicAuthScheme());
-                    } else if (clientCredentials.jwtAssertionProvided()
+                    } else if (clientCredentials.jwtClientAssertionProvided()
                             && clientCredentials.clientAssertionProvider() != null
                             && oidcConfig.credentials().jwt().source() == Credentials.Jwt.Source.BEARER) {
                         return clientCredentials.clientAssertionProvider().getClientAssertion()
