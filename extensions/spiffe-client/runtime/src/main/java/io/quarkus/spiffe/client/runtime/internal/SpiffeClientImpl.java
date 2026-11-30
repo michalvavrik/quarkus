@@ -20,8 +20,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
 
-import jakarta.annotation.PreDestroy;
-
 import io.quarkus.runtime.configuration.ConfigurationException;
 import io.quarkus.spiffe.client.SpiffeAuthorizationException;
 import io.quarkus.spiffe.client.SpiffeClient;
@@ -50,7 +48,7 @@ import io.vertx.grpc.client.GrpcClient;
 import io.vertx.grpc.common.GrpcStatus;
 import io.vertx.grpc.common.ServiceName;
 
-final class SpiffeClientImpl implements SpiffeClient {
+public final class SpiffeClientImpl implements SpiffeClient {
 
     private static final Base64.Encoder PEM_ENCODER = Base64.getMimeEncoder(64, new byte[] { '\n' });
     private static final ServiceName SERVICE_NAME = ServiceName.create("SpiffeWorkloadAPI");
@@ -64,10 +62,13 @@ final class SpiffeClientImpl implements SpiffeClient {
     private final Set<String> defaultAudiences;
     private final long requestTimeoutMs;
 
-    SpiffeClientImpl(SpiffeClientConfig config, Vertx vertx) {
+    public SpiffeClientImpl(SpiffeClientConfig config, Vertx vertx) {
+        // the client is created at startup, so an application that has the extension but no endpoint does not start
         URI endpointSocket = config.endpointSocket().orElseThrow(() -> new ConfigurationException(
                 "The 'quarkus.spiffe-client.endpoint-socket' configuration property is not set"
-                        + " and the 'SPIFFE_ENDPOINT_SOCKET' environment variable is not defined"));
+                        + " and the 'SPIFFE_ENDPOINT_SOCKET' environment variable is not defined."
+                        + " An application that does not use the SPIFFE client can disable it with the build-time"
+                        + " property 'quarkus.spiffe-client.enabled=false'"));
         this.server = toSocketAddress(endpointSocket);
         this.client = GrpcClient.client(vertx, new HttpClientOptions()
                 .setHttp2ClearTextUpgrade(false)
@@ -94,6 +95,8 @@ final class SpiffeClientImpl implements SpiffeClient {
                 .timeout(requestTimeoutMs, MILLISECONDS)
                 .onFailure(t -> emitter.fail(new SpiffeConnectionException("Failed to connect to SPIRE agent", t)))
                 .onSuccess(grpcRequest -> {
+                    // a subscriber that gives up, for example after a timeout, must not leave the stream open
+                    emitter.onTermination(grpcRequest::cancel);
                     grpcRequest.serviceName(SERVICE_NAME);
                     grpcRequest.methodName(FETCH_X509_SVID_METHOD);
                     grpcRequest.headers().set(SECURITY_HEADER_KEY, SECURITY_HEADER_VALUE);
@@ -162,8 +165,7 @@ final class SpiffeClientImpl implements SpiffeClient {
         return fetchWorkloadJsonWebTokens(audiences).toUni();
     }
 
-    @PreDestroy
-    void close() {
+    public void close() {
         client.close();
     }
 
@@ -405,12 +407,30 @@ final class SpiffeClientImpl implements SpiffeClient {
 
     }
 
-    private static Exception mapGrpcError(GrpcStatus status, String message) {
+    static Exception mapGrpcError(GrpcStatus status, String message) {
         String detail = message != null ? status.name() + ": " + message : status.name();
         if (status == GrpcStatus.PERMISSION_DENIED) {
             return new SpiffeAuthorizationException(detail);
         }
-        return new SpiffeConnectionException(detail);
+        return new SpiffeConnectionException(detail, new WorkloadApiStatusException(status));
+    }
+
+    // SPIFFE Workload Endpoint 6 and appendix A: a client does not retry INVALID_ARGUMENT, which is an error of the
+    // client, and UNIMPLEMENTED, which means that the endpoint does not have the method
+    static boolean isUnrecoverable(Throwable failure) {
+        return failure.getCause() instanceof WorkloadApiStatusException e
+                && (e.status == GrpcStatus.INVALID_ARGUMENT || e.status == GrpcStatus.UNIMPLEMENTED);
+    }
+
+    // the cause of a SpiffeConnectionException that reports a gRPC status of the Workload API
+    private static final class WorkloadApiStatusException extends Exception {
+
+        private final GrpcStatus status;
+
+        private WorkloadApiStatusException(GrpcStatus status) {
+            super("The Workload API answered with the gRPC status " + status.name(), null, false, false);
+            this.status = status;
+        }
     }
 
     private static SocketAddress toSocketAddress(URI uri) {

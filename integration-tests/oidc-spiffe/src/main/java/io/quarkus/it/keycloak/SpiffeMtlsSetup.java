@@ -4,8 +4,8 @@ import jakarta.enterprise.event.Observes;
 
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
-import io.quarkus.spiffe.client.SpiffeClient;
 import io.quarkus.spiffe.svid.x509.WorkloadCertificateDocument;
+import io.quarkus.spiffe.svid.x509.X509SvidCachingClient;
 import io.quarkus.tls.BaseTlsConfiguration;
 import io.quarkus.tls.TlsConfiguration;
 import io.quarkus.vertx.http.security.HttpSecurity;
@@ -19,12 +19,16 @@ import io.vertx.core.net.TrustOptions;
 
 class SpiffeMtlsSetup {
 
-    void configure(@Observes HttpSecurity httpSecurity, SpiffeClient spiffeClient,
+    void configure(@Observes HttpSecurity httpSecurity, X509SvidCachingClient x509SvidCachingClient,
             @ConfigProperty(name = "spiffe.mtls.enabled", defaultValue = "false") boolean mtlsEnabled) {
         if (!mtlsEnabled) {
             return;
         }
-        WorkloadCertificateDocument cert = spiffeClient.getWorkloadCertificate().await().indefinitely();
+        // the caching client fetched the X.509-SVID before the HTTP security is configured
+        WorkloadCertificateDocument cert = x509SvidCachingClient.getCurrentWorkloadCertificate();
+        if (cert == null) {
+            throw new IllegalStateException("The caching X.509-SVID client has no X.509-SVID");
+        }
         TlsConfiguration tlsConfiguration = new SpiffeTlsConfiguration(cert);
         httpSecurity
                 .mTLS(MTLS.request("spiffe-mtls", tlsConfiguration))

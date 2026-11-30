@@ -48,4 +48,27 @@ public interface SpiffeClientConfig {
      */
     @WithDefault("10s")
     Duration requestTimeout();
+
+    /**
+     * Configuration of the caching X.509-SVID client.
+     */
+    X509SvidConfig x509Svid();
+
+    interface X509SvidConfig {
+
+        String DEFAULT_REFRESH_INTERVAL = "5m";
+
+        /**
+         * How often the caching X.509-SVID client fetches the X.509-SVID from the SPIFFE Workload API.
+         * <p>
+         * The SPIRE Agent rotates an X.509-SVID when about half of its lifetime has passed. Keep the interval well
+         * below the X.509-SVID lifetime, which is one hour by default in SPIRE. The client logs a warning when the
+         * interval exceeds a quarter of that lifetime.
+         * <p>
+         * Set this property only when the application injects the caching X.509-SVID client. Otherwise, the
+         * application fails to start.
+         */
+        @WithDefault(DEFAULT_REFRESH_INTERVAL)
+        Duration refreshInterval();
+    }
 }

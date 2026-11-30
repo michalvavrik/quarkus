@@ -46,6 +46,8 @@ quarkus.spiffe-client.endpoint-socket=unix:///run/spire/sockets/agent.sock
 
 If `quarkus.spiffe-client.endpoint-socket` is not set, the extension falls back to the standard `SPIFFE_ENDPOINT_SOCKET` environment variable as defined by the https://spiffe.io/docs/latest/spiffe-specs/spiffe_workload_endpoint/#4-locating-the-endpoint[SPIFFE Workload Endpoint specification].
 This environment variable is typically set by the SPIRE Agent for workloads it manages.
+The application fails to start when neither of them is set.
+If the application does not use the SPIFFE client, remove the extension or set the build-time property `quarkus.spiffe-client.enabled` to `false`.
 
 The URI must use one of the following schemes, as defined by the https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE_Workload_Endpoint.md[SPIFFE Workload Endpoint] specification:
 
@@ -211,6 +213,43 @@ In that case, the https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID
 SPIFFE-aware trust validation via TLS registry integration will be provided in a future release.
 
 TIP: The `io.quarkus.spiffe.client.SpiffeClient` class extends both `JwtSvidClient` and `X509SvidClient` classes. When your workload needs both JWT-SVIDs and X.509-SVIDs, consider injecting `SpiffeClient` instead of dealing with both `JwtSvidClient` and `X509SvidClient` clients.
+
+[[x509-svid-caching-client]]
+=== Caching X.509-SVID client
+
+The `X509SvidClient` requests the X.509-SVID from the SPIRE Agent every time you call it.
+To keep the current X.509-SVID in memory, inject the `X509SvidCachingClient` CDI bean:
+
+[source,java]
+----
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.inject.Inject;
+
+import io.quarkus.spiffe.svid.x509.WorkloadCertificateDocument;
+import io.quarkus.spiffe.svid.x509.X509SvidCachingClient;
+
+@ApplicationScoped
+public class MyService {
+
+    @Inject
+    X509SvidCachingClient x509SvidCachingClient; <1>
+
+    public String getSpiffeId() {
+        WorkloadCertificateDocument x509Svid = x509SvidCachingClient.getCurrentWorkloadCertificate(); <2>
+        if (x509Svid == null) { <3>
+            throw new IllegalStateException("The workload has no X.509-SVID");
+        }
+        return x509Svid.subject();
+    }
+}
+----
+<1> Quarkus fetches the X.509-SVID only when it detects that the `X509SvidCachingClient` is injected. It does not detect a programmatic lookup.
+<2> Returns the X.509-SVID that the caching client holds. This method does not call the SPIRE Agent and does not block.
+<3> The caching client holds no X.509-SVID when it could not fetch one, for example because the SPIRE Agent is not available.
+
+The caching client fetches the X.509-SVID when the application starts, and then again every `quarkus.spiffe-client.x509-svid.refresh-interval`, which is five minutes by default.
+The application start waits up to one minute for the first X.509-SVID.
+SPIRE rotates an X.509-SVID when about half of its lifetime has passed, so keep the refresh interval well below that lifetime.
 
 == Testing
 

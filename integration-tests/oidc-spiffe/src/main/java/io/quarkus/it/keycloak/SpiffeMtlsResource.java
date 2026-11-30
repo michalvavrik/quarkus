@@ -11,8 +11,8 @@ import jakarta.ws.rs.WebApplicationException;
 
 import io.quarkus.rest.client.reactive.QuarkusRestClientBuilder;
 import io.quarkus.security.identity.SecurityIdentity;
-import io.quarkus.spiffe.client.SpiffeClient;
 import io.quarkus.spiffe.svid.x509.WorkloadCertificateDocument;
+import io.quarkus.spiffe.svid.x509.X509SvidCachingClient;
 import io.quarkus.spiffe.svid.x509.X509SvidClient;
 import io.quarkus.tls.BaseTlsConfiguration;
 import io.quarkus.tls.TlsConfiguration;
@@ -39,7 +39,7 @@ public class SpiffeMtlsResource {
     TlsConfigurationRegistry tlsRegistry;
 
     @Inject
-    SpiffeClient spiffeClient;
+    X509SvidCachingClient x509SvidCachingClient;
 
     @Inject
     X509SvidClient x509SvidClient;
@@ -59,7 +59,7 @@ public class SpiffeMtlsResource {
     @GET
     @Path("/client/webclient/authenticated")
     public Uni<MtlsResult> webclientAuthenticated(@QueryParam("port") int port) {
-        return spiffeClient.getWorkloadCertificate()
+        return x509SvidCachingClient.getWorkloadCertificate()
                 .flatMap(cert -> {
                     var options = new WebClientOptions()
                             .setSsl(true)
@@ -99,7 +99,7 @@ public class SpiffeMtlsResource {
     @GET
     @Path("/client/rest/authenticated")
     public MtlsResult restAuthenticated(@QueryParam("port") int port) {
-        var cert = x509SvidClient.getWorkloadCertificate().await().indefinitely();
+        var cert = x509SvidCachingClient.getCurrentWorkloadCertificate();
         String expectedPrincipal = cert.certificateChain().chain().get(0)
                 .getSubjectX500Principal().getName();
         TlsConfiguration tlsConfiguration = new SpiffeTlsConfiguration(toKeyCertOptions(cert), toTrustOptions(cert));
@@ -116,7 +116,7 @@ public class SpiffeMtlsResource {
     @GET
     @Path("/client/rest/unauthorized")
     public String restUnauthorized(@QueryParam("port") int port) {
-        var cert = spiffeClient.getWorkloadCertificate().await().indefinitely();
+        var cert = x509SvidClient.getWorkloadCertificate().await().indefinitely();
         TlsConfiguration trustOnly = new SpiffeTlsConfiguration(null, toTrustOptions(cert));
 
         MtlsServerClient client = QuarkusRestClientBuilder.newBuilder()
