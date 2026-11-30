@@ -154,9 +154,11 @@ class X509SvidCachingClientImplTest {
         assertThat(client.getCurrentWorkloadCertificate()).isNull();
         // and it stops the periodic fetch, which would get the document that the agent has now
         await().during(Duration.ofMillis(500)).atMost(TIMEOUT).until(() -> agent.fetches.get() == 1);
-        // no fetch is pending anymore, so another one can be requested
+        // nothing requests the document anymore, and a caller gets the failure that ended the fetching
         client.refresh();
-        await().atMost(TIMEOUT).until(() -> client.getCurrentWorkloadCertificate() == agent.document);
+        assertThatThrownBy(() -> client.getWorkloadCertificate().await().atMost(TIMEOUT)).hasCause(agent.failure);
+        assertThat(agent.fetches).hasValue(1);
+        assertThat(client.getCurrentWorkloadCertificate()).isNull();
     }
 
     @ParameterizedTest
@@ -387,6 +389,25 @@ class X509SvidCachingClientImplTest {
     }
 
     @Test
+    void startupWaitLeavesNoTimerBehind() throws Exception {
+        TimerTracker timers = new TimerTracker(vertx);
+        Timing patient = new Timing(FAST.startupWait(), FAST.backoff(), FAST.maxBackoff(), Duration.ofMinutes(1));
+        StubAgent agent = new StubAgent(document(leaf));
+        agent.holdsLeft.set(1);
+        X509SvidCachingClientImpl client = new X509SvidCachingClientImpl(agent, timers.vertx(), NO_PERIODIC_FETCH,
+                patient);
+        clients.add(client);
+        client.start();
+        CompletableFuture<Void> startOfTheApplication = client.awaitFirstFetch();
+        // the periodic fetch and the limit of the wait
+        assertThat(timers.active()).hasSize(2);
+        agent.release();
+        startOfTheApplication.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        // the first document arrived, so nothing limits the wait anymore
+        assertThat(timers.active()).hasSize(1);
+    }
+
+    @Test
     void closeCancelsThePendingRequestAndEndsTheWait() throws Exception {
         Timing patient = new Timing(FAST.startupWait(), FAST.backoff(), FAST.maxBackoff(), Duration.ofMinutes(1));
         StubAgent agent = new StubAgent(document(leaf));
@@ -402,14 +423,17 @@ class X509SvidCachingClientImplTest {
     }
 
     @Test
-    void closedClientCachesNoDocument() throws Exception {
+    void closedClientHandsOutNoDocument() throws Exception {
         StubAgent agent = new StubAgent(document(leaf));
         X509SvidCachingClientImpl client = start(agent, FAST, NO_PERIODIC_FETCH);
         awaitFirstFetch(client);
         client.close();
-        // the request still reaches the agent, but its answer must not become the current document
-        assertThat(client.getWorkloadCertificate().await().atMost(TIMEOUT)).isSameAs(agent.document);
         assertThat(client.getCurrentWorkloadCertificate()).isNull();
+        assertThatThrownBy(() -> client.getWorkloadCertificate().await().atMost(TIMEOUT))
+                .hasCauseInstanceOf(SpiffeConnectionException.class)
+                .hasMessageContaining("closed");
+        // a closed client does not call the Workload API
+        assertThat(agent.fetches).hasValue(1);
     }
 
     @Test
@@ -422,26 +446,71 @@ class X509SvidCachingClientImplTest {
     }
 
     @Test
-    void getWorkloadCertificateFetchesWhenThereIsNoDocument() throws Exception {
+    void getWorkloadCertificateWaitsForTheFetchThatIsRunning() throws Exception {
+        // the held request must not time out during the test
+        Timing patient = new Timing(FAST.startupWait(), FAST.backoff(), FAST.maxBackoff(), Duration.ofMinutes(1));
         StubAgent agent = new StubAgent(document(leaf));
+        agent.holdsLeft.set(1);
+        X509SvidCachingClientImpl client = start(agent, patient, NO_PERIODIC_FETCH);
+        List<CompletableFuture<WorkloadCertificateDocument>> callers = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            callers.add(client.getWorkloadCertificate().subscribeAsCompletionStage());
+        }
+        assertThat(callers).noneMatch(CompletableFuture::isDone);
+        agent.release();
+        for (CompletableFuture<WorkloadCertificateDocument> caller : callers) {
+            assertThat(caller.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)).isSameAs(agent.document);
+        }
+        // the callers got the document of the one request that the client sent
+        assertThat(agent.fetches).hasValue(1);
+    }
+
+    @Test
+    void getWorkloadCertificateFailsWithTheFailureOfTheLastFetch() {
+        StubAgent agent = new StubAgent(document(leaf));
+        agent.failure = new SpiffeAuthorizationException("PERMISSION_DENIED: no identity issued");
         agent.failuresLeft.set(1);
         X509SvidCachingClientImpl client = start(agent, NO_RETRY, NO_PERIODIC_FETCH);
-        await().atMost(TIMEOUT).until(() -> agent.fetches.get() == 1);
+        // the agent would answer now, but the client waits for its retry and a caller does not send a request
+        assertThatThrownBy(() -> client.getWorkloadCertificate().await().atMost(TIMEOUT))
+                .hasCause(agent.failure);
+        assertThat(agent.fetches).hasValue(1);
         assertThat(client.getCurrentWorkloadCertificate()).isNull();
+    }
+
+    @Test
+    void getWorkloadCertificateFetchesWhenTheDocumentExpiredBeforeTheNextRefresh() throws Exception {
+        // X.509 times have a precision of one second, so this certificate is valid for two to three seconds
+        Instant now = Instant.now();
+        StubAgent agent = new StubAgent(document(certificate(now.minusSeconds(60), now.plusSeconds(3))));
+        X509SvidCachingClientImpl client = start(agent, FAST, NO_PERIODIC_FETCH);
+        awaitFirstFetch(client);
+        await().atMost(TIMEOUT).until(() -> client.getCurrentWorkloadCertificate() == null);
+        agent.document = document(leaf);
+        // no fetch is running and the last one did not fail, so the client fetches now
         assertThat(client.getWorkloadCertificate().await().atMost(TIMEOUT)).isSameAs(agent.document);
-        // and the fetched document is the current one from now on
         assertThat(client.getCurrentWorkloadCertificate()).isSameAs(agent.document);
         assertThat(agent.fetches).hasValue(2);
     }
 
     @Test
-    void getWorkloadCertificateFailsWhenTheFetchFails() {
+    void getWorkloadCertificateLooksForTheDocumentWhenItIsSubscribed() throws Exception {
         StubAgent agent = new StubAgent(document(leaf));
+        X509SvidCachingClientImpl client = start(agent, NO_RETRY, NO_PERIODIC_FETCH);
+        awaitFirstFetch(client);
+        // an application may keep the Uni and subscribe to it again and again
+        Uni<WorkloadCertificateDocument> kept = client.getWorkloadCertificate();
+        assertThat(kept.await().atMost(TIMEOUT)).isSameAs(agent.document);
+        agent.document = document(rotatedLeaf);
+        client.refresh();
+        await().atMost(TIMEOUT).until(() -> client.getCurrentWorkloadCertificate() == agent.document);
+        assertThat(kept.await().atMost(TIMEOUT)).isSameAs(agent.document);
+        // the Workload API no longer issues the document, so the kept Uni must not hand it out either
         agent.failure = new SpiffeAuthorizationException("PERMISSION_DENIED: no identity issued");
         agent.failuresLeft.set(Integer.MAX_VALUE);
-        X509SvidCachingClientImpl client = start(agent, NO_RETRY, NO_PERIODIC_FETCH);
-        assertThatThrownBy(() -> client.getWorkloadCertificate().await().atMost(TIMEOUT))
-                .hasCause(agent.failure);
+        client.refresh();
+        await().atMost(TIMEOUT).until(() -> client.getCurrentWorkloadCertificate() == null);
+        assertThatThrownBy(() -> kept.await().atMost(TIMEOUT)).hasCause(agent.failure);
     }
 
     @Test
@@ -453,16 +522,6 @@ class X509SvidCachingClientImplTest {
         assertThatThrownBy(() -> client(agent, FAST, Duration.ofNanos(500_000)))
                 .isInstanceOf(ConfigurationException.class)
                 .hasMessageContaining("at least one millisecond");
-    }
-
-    @Test
-    void refreshIntervalIsRejectedWhenNothingUsesIt() {
-        assertThatThrownBy(() -> X509SvidCachingClientImpl.failIfRefreshIntervalIsSet(() -> Duration.ofMinutes(1)))
-                .isInstanceOf(ConfigurationException.class)
-                .hasMessageContaining("quarkus.spiffe-client.x509-svid.refresh-interval")
-                .hasMessageContaining("does not inject the X509SvidCachingClient");
-        // the default is what an application has that does not set the property
-        X509SvidCachingClientImpl.failIfRefreshIntervalIsSet(() -> Duration.ofMinutes(5));
     }
 
     @Test

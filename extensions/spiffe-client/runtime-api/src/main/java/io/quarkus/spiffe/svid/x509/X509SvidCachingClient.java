@@ -26,8 +26,11 @@ public interface X509SvidCachingClient extends X509SvidClient {
     WorkloadCertificateDocument getCurrentWorkloadCertificate();
 
     /**
-     * Returns the X.509 workload certificate document (X.509-SVID) that this client holds. If this client holds no
-     * X.509-SVID, it requests one from the SPIRE Agent.
+     * Returns the X.509 workload certificate document (X.509-SVID) that this client holds.
+     * <p>
+     * If this client holds no X.509-SVID, the returned {@link Uni} waits for the fetch that this client is running. If
+     * the last fetch failed and this client has not fetched again yet, the returned {@link Uni} fails with the failure
+     * of that fetch.
      *
      * @return a {@link Uni} that emits a single {@link WorkloadCertificateDocument}, never {@code null}; fails with
      *         {@link SpiffeAuthorizationException} when the workload is not authorized for any

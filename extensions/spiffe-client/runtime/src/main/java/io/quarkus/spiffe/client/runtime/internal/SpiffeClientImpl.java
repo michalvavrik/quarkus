@@ -37,6 +37,7 @@ import io.quarkus.spiffe.svid.x509.WorkloadTrustBundle;
 import io.smallrye.common.os.OS;
 import io.smallrye.mutiny.Multi;
 import io.smallrye.mutiny.Uni;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClientOptions;
@@ -45,6 +46,8 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.core.net.SocketAddress;
 import io.vertx.core.tracing.TracingPolicy;
 import io.vertx.grpc.client.GrpcClient;
+import io.vertx.grpc.client.GrpcClientRequest;
+import io.vertx.grpc.client.GrpcClientResponse;
 import io.vertx.grpc.common.GrpcStatus;
 import io.vertx.grpc.common.ServiceName;
 
@@ -91,48 +94,54 @@ public final class SpiffeClientImpl implements SpiffeClient {
     public Uni<WorkloadCertificateDocument> getWorkloadCertificate() {
         Buffer payload = Buffer.buffer(X509SVIDRequest.newBuilder().build().toByteArray());
 
-        return Uni.createFrom().emitter(emitter -> client.request(server)
-                .timeout(requestTimeoutMs, MILLISECONDS)
-                .onFailure(t -> emitter.fail(new SpiffeConnectionException("Failed to connect to SPIRE agent", t)))
-                .onSuccess(grpcRequest -> {
-                    // a subscriber that gives up, for example after a timeout, must not leave the stream open
-                    emitter.onTermination(grpcRequest::cancel);
-                    grpcRequest.serviceName(SERVICE_NAME);
-                    grpcRequest.methodName(FETCH_X509_SVID_METHOD);
-                    grpcRequest.headers().set(SECURITY_HEADER_KEY, SECURITY_HEADER_VALUE);
+        return Uni.createFrom().emitter(emitter -> {
+            Future<GrpcClientRequest<Buffer, Buffer>> request = client.request(server);
+            request.timeout(requestTimeoutMs, MILLISECONDS)
+                    .onFailure(t -> emitter.fail(new SpiffeConnectionException("Failed to connect to SPIRE agent", t)));
+            // Not on the future with the timeout. A request that arrives after the timeout holds a stream of the
+            // connection as well, and the connection only gets the stream back from a request that was sent.
+            request.onSuccess(grpcRequest -> {
+                grpcRequest.serviceName(SERVICE_NAME);
+                grpcRequest.methodName(FETCH_X509_SVID_METHOD);
+                grpcRequest.headers().set(SECURITY_HEADER_KEY, SECURITY_HEADER_VALUE);
 
-                    grpcRequest.send(payload)
-                            .onFailure(t -> emitter.fail(
-                                    new SpiffeConnectionException("Failed to send request to SPIRE agent", t)))
-                            .onSuccess(grpcResponse -> grpcResponse
-                                    .exceptionHandler(t -> emitter.fail(
-                                            new SpiffeConnectionException("SPIRE agent connection error", t)))
-                                    .errorHandler(error -> emitter
-                                            .fail(mapGrpcError(error.status, grpcResponse.statusMessage())))
-                                    .handler(message -> {
-                                        try {
-                                            X509SVIDResponse response = X509SVIDResponse.parseFrom(message.getBytes());
-                                            emitter.complete(toWorkloadCertificate(response));
-                                        } catch (SpiffeConnectionException e) {
-                                            emitter.fail(e);
-                                        } catch (Exception e) {
-                                            emitter.fail(new SpiffeConnectionException(
-                                                    "Failed to parse X.509-SVID response from SPIRE agent", e));
-                                        } finally {
-                                            grpcRequest.cancel();
-                                        }
-                                    })
-                                    .endHandler(v -> {
-                                        GrpcStatus status = grpcResponse.status();
-                                        if (status != null && status != GrpcStatus.OK) {
-                                            emitter.fail(mapGrpcError(status, grpcResponse.statusMessage()));
-                                        } else {
-                                            // this should be NO-OP if the message arrived
-                                            emitter.fail(new SpiffeConnectionException(
-                                                    "X.509-SVID stream ended without sending any message"));
-                                        }
-                                    }));
-                }));
+                Future<GrpcClientResponse<Buffer, Buffer>> sent = grpcRequest.send(payload);
+                // A subscriber that gives up, for example after a timeout, must not leave the stream open. This comes
+                // after the request was sent, because a request that is cancelled before keeps its stream for good.
+                emitter.onTermination(grpcRequest::cancel);
+                sent
+                        .onFailure(t -> emitter.fail(
+                                new SpiffeConnectionException("Failed to send request to SPIRE agent", t)))
+                        .onSuccess(grpcResponse -> grpcResponse
+                                .exceptionHandler(t -> emitter.fail(
+                                        new SpiffeConnectionException("SPIRE agent connection error", t)))
+                                .errorHandler(error -> emitter
+                                        .fail(mapGrpcError(error.status, grpcResponse.statusMessage())))
+                                .handler(message -> {
+                                    try {
+                                        X509SVIDResponse response = X509SVIDResponse.parseFrom(message.getBytes());
+                                        emitter.complete(toWorkloadCertificate(response));
+                                    } catch (SpiffeConnectionException e) {
+                                        emitter.fail(e);
+                                    } catch (Exception e) {
+                                        emitter.fail(new SpiffeConnectionException(
+                                                "Failed to parse X.509-SVID response from SPIRE agent", e));
+                                    } finally {
+                                        grpcRequest.cancel();
+                                    }
+                                })
+                                .endHandler(v -> {
+                                    GrpcStatus status = grpcResponse.status();
+                                    if (status != null && status != GrpcStatus.OK) {
+                                        emitter.fail(mapGrpcError(status, grpcResponse.statusMessage()));
+                                    } else {
+                                        // this should be NO-OP if the message arrived
+                                        emitter.fail(new SpiffeConnectionException(
+                                                "X.509-SVID stream ended without sending any message"));
+                                    }
+                                }));
+            });
+        });
     }
 
     @Override

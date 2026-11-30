@@ -2,7 +2,8 @@ package io.quarkus.spiffe.client.runtime.internal;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.jboss.logging.Logger;
 
@@ -16,6 +17,9 @@ import io.vertx.core.Vertx;
  * An SVID that a caching client keeps in memory. This is what the caching clients of the SVID types have in common:
  * a request to the Workload API has a deadline, a failed request is retried, the SVID that the Workload API denies is
  * dropped, and the SVID is handed out until it expires. The caching client decides when the SVID is refreshed.
+ * <p>
+ * Only one request to the Workload API runs at a time. A caller that finds no SVID gets the result of that request and
+ * never sends a request of its own.
  */
 abstract class CachedSvid<T> {
 
@@ -27,9 +31,12 @@ abstract class CachedSvid<T> {
     private final Duration backoff;
     private final Duration maxBackoff;
     private final Duration requestTimeout;
-    // one refresh at a time: a refresh is skipped while the previous one is running or waiting for its retry
-    private final AtomicBoolean refreshing = new AtomicBoolean();
-    private volatile Current<T> current;
+    private final AtomicReference<Current<T>> current = new AtomicReference<>();
+    // The request that is running, or the last one that ended. It completes without a failure when the request brought
+    // the SVID. A refresh is skipped while the request is running, and after it failed: then its retry comes next,
+    // unless the failure must not be retried.
+    private final AtomicReference<CompletableFuture<Void>> lastRequest = new AtomicReference<>(
+            CompletableFuture.completedFuture(null));
     private volatile boolean closed;
     private volatile boolean failing; // the first failure is a warning, the recovery an info, the rest debug
     private volatile long retryTimer = -1;
@@ -70,8 +77,8 @@ abstract class CachedSvid<T> {
     protected abstract void updated(T svid);
 
     /**
-     * Called when the Workload API rejected the request in a way that must not be retried. No refresh is running
-     * anymore, and the caching client reports the failure and decides whether it refreshes the SVID again.
+     * Called when the Workload API rejected the request in a way that must not be retried. The SVID is not requested
+     * again, and the caching client reports the failure.
      */
     protected abstract void stopped(Throwable failure);
 
@@ -79,12 +86,13 @@ abstract class CachedSvid<T> {
      * Returns the SVID without calling the Workload API, {@code null} if there is none or if it expired.
      */
     T current() {
-        Current<T> current = this.current;
+        Current<T> current = this.current.get();
         if (current == null) {
             return null;
         }
         if (Instant.now().isAfter(current.expiry)) {
-            if (current.expiryWarned.compareAndSet(false, true)) {
+            // the expired SVID is not kept any longer, but an SVID that arrives at this moment stays
+            if (this.current.compareAndSet(current, null)) {
                 log.warnf("The %s expired at %s and no new one was fetched. The client holds no valid %s until a new one"
                         + " arrives.", name, current.expiry, name);
             }
@@ -94,24 +102,39 @@ abstract class CachedSvid<T> {
     }
 
     /**
-     * Returns the SVID, and requests it from the Workload API if there is none or if it expired.
+     * Returns the SVID. If there is none, or if it expired, the result is that of the request to the Workload API that is
+     * running. While a failed request waits for its retry, and after a failure that must not be retried, the result is
+     * that failure.
      */
     Uni<T> get() {
-        T svid = current();
-        if (svid != null) {
-            return Uni.createFrom().item(svid);
-        }
-        return request();
+        // deferred, so that every subscription looks for the SVID at its own time
+        return Uni.createFrom().deferred(() -> {
+            T svid = current();
+            if (svid != null) {
+                return Uni.createFrom().item(svid);
+            }
+            if (closed) {
+                return Uni.createFrom().failure(noSvid());
+            }
+            // no request is running when the SVID expired before the next refresh
+            refresh();
+            return result(lastRequest.get());
+        });
     }
 
     /**
-     * Requests the SVID from the Workload API and retries until the request succeeds.
+     * Requests the SVID from the Workload API and retries until the request succeeds. Does nothing while a request is
+     * running, while a failed request waits for its retry, and after a failure that must not be retried.
      */
     void refresh() {
-        if (closed || !refreshing.compareAndSet(false, true)) {
+        CompletableFuture<Void> last = lastRequest.get();
+        if (closed || !last.isDone() || last.isCompletedExceptionally()) {
             return;
         }
-        refresh(0);
+        CompletableFuture<Void> next = new CompletableFuture<>();
+        if (lastRequest.compareAndSet(last, next)) {
+            send(next, 0);
+        }
     }
 
     void close() {
@@ -121,7 +144,9 @@ abstract class CachedSvid<T> {
         if (pendingRequest != null) {
             pendingRequest.cancel();
         }
-        current = null;
+        current.set(null);
+        // the cancelled request never ends, and nobody must wait for it
+        lastRequest.get().completeExceptionally(noSvid());
     }
 
     // doubles from the first delay up to the longest delay
@@ -131,17 +156,28 @@ abstract class CachedSvid<T> {
         return retry >= Long.numberOfLeadingZeros(first) - 1 ? max : Math.min(first << retry, max);
     }
 
-    private void refresh(int retry) {
+    private void send(CompletableFuture<Void> outcome, int retry) {
         if (closed) {
+            outcome.completeExceptionally(noSvid());
             return;
         }
-        pendingRequest = request().subscribe().with(svid -> {
+        Cancellable request = request().subscribe().with(svid -> {
             if (failing) {
                 failing = false;
                 log.infof("Fetching the %s from the Workload API works again", name);
             }
-            refreshing.set(false);
-        }, failure -> failed(failure, retry));
+            outcome.complete(null);
+        }, failure -> {
+            // first, so that a denied SVID is dropped before a caller learns about the failure
+            failed(failure, retry);
+            outcome.completeExceptionally(failure);
+        });
+        pendingRequest = request;
+        if (closed) {
+            // closed while the request was sent
+            request.cancel();
+            outcome.completeExceptionally(noSvid());
+        }
     }
 
     // a single request with a deadline
@@ -164,15 +200,15 @@ abstract class CachedSvid<T> {
         if (closed) {
             return Uni.createFrom().item(svid);
         }
-        Current<T> previous = current;
+        Current<T> previous = current.get();
         if (previous != null && unchanged(previous.svid, svid)) {
             log.tracef("The %s is unchanged", name);
             return Uni.createFrom().item(previous.svid);
         }
-        current = new Current<>(svid, expiry);
+        current.set(new Current<>(svid, expiry));
         if (closed) {
             // closed while this request completed, a closed client must not hand out an SVID
-            current = null;
+            current.set(null);
             return Uni.createFrom().item(svid);
         }
         log.debugf("The %s is valid until %s", name, expiry);
@@ -188,12 +224,10 @@ abstract class CachedSvid<T> {
         if (failure instanceof SpiffeAuthorizationException) {
             // SPIFFE Workload API 5.2.1: a client should cease using the SVID that the Workload API no longer issues
             // to it
-            dropped = current != null;
-            current = null;
+            dropped = current.getAndSet(null) != null;
         }
         if (SpiffeClientImpl.isUnrecoverable(failure)) {
             // SPIFFE Workload Endpoint 6 and appendix A: the client reports the error and does not retry
-            refreshing.set(false);
             stopped(failure);
             return;
         }
@@ -209,17 +243,37 @@ abstract class CachedSvid<T> {
         }
         // the retry count only selects the delay, it must not overflow during a long outage
         int nextRetry = retry == Integer.MAX_VALUE ? retry : retry + 1;
-        retryTimer = vertx.setTimer(backoff(retry), ignored -> refresh(nextRetry));
+        retryTimer = vertx.setTimer(backoff(retry), ignored -> {
+            CompletableFuture<Void> next = new CompletableFuture<>();
+            lastRequest.set(next);
+            send(next, nextRetry);
+        });
         if (closed) {
             // closed while the retry was scheduled
             vertx.cancelTimer(retryTimer);
         }
     }
 
-    private record Current<T>(T svid, Instant expiry, AtomicBoolean expiryWarned) {
+    // the SVID once the request has ended
+    private Uni<T> result(CompletableFuture<Void> outcome) {
+        return Uni.createFrom().emitter(emitter -> outcome.whenComplete((ignored, failure) -> {
+            if (failure != null) {
+                emitter.fail(failure);
+                return;
+            }
+            T svid = current();
+            if (svid != null) {
+                emitter.complete(svid);
+            } else {
+                emitter.fail(noSvid());
+            }
+        }));
+    }
 
-        Current(T svid, Instant expiry) {
-            this(svid, expiry, new AtomicBoolean());
-        }
+    private SpiffeConnectionException noSvid() {
+        return new SpiffeConnectionException("The client holds no " + name + (closed ? " because it is closed" : ""));
+    }
+
+    private record Current<T>(T svid, Instant expiry) {
     }
 }

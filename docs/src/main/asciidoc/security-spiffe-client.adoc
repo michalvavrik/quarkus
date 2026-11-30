@@ -243,7 +243,7 @@ public class MyService {
     }
 }
 ----
-<1> Quarkus fetches the X.509-SVID only when it detects that the `X509SvidCachingClient` is injected. It does not detect a programmatic lookup.
+<1> Quarkus fetches the X.509-SVID only when it detects that the `X509SvidCachingClient` is injected. It does not detect a lookup with `CDI.current()` or `Arc.container()`.
 <2> Returns the X.509-SVID that the caching client holds. This method does not call the SPIRE Agent and does not block.
 <3> The caching client holds no X.509-SVID when it could not fetch one, for example because the SPIRE Agent is not available.
 

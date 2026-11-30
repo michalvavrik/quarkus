@@ -70,12 +70,6 @@ final class SpiffeClientProcessor {
     ServiceStartBuildItem produceX509SvidCachingClient(BeanDiscoveryFinishedBuildItem beans,
             ServiceRegistrar serviceRegistrar, BuildProducer<SyntheticBeanBuildItem> syntheticBeanProducer) {
         if (!isX509SvidCachingClientInjected(beans)) {
-            // the refresh interval of a client that the application does not have is a configuration mistake
-            serviceRegistrar
-                    .forService("io.quarkus.spiffe.client.x509-svid-refresh-interval-check")
-                    .atPhase(Phase.INFRASTRUCTURE)
-                    .require(SpiffeClientConfig.class)
-                    .onStart((ctx, config) -> X509SvidCachingClientImpl.failIfRefreshIntervalIsSet(config.x509Svid()));
             return null;
         }
         serviceRegistrar
@@ -89,6 +83,9 @@ final class SpiffeClientProcessor {
         // The wait for the first X.509-SVID is a separate service. A service that starts asynchronously cannot provide
         // the value of a bean, so the service above creates the client at once, and this one delays the startup event,
         // and with it the application beans, until the first fetch is over.
+        // It must stay in this build step. The recorder that initializes the synthetic beans at runtime starts after
+        // every service of a build step that produces such a bean. So whatever waits for these beans, for example the
+        // HTTP security configuration, also waits for the first fetch.
         serviceRegistrar
                 .forService("io.quarkus.spiffe.client.x509-svid-first-fetch")
                 .atPhase(Phase.INFRASTRUCTURE)

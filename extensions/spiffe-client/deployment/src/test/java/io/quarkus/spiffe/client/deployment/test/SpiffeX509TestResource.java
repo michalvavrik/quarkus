@@ -54,6 +54,7 @@ import io.smallrye.certs.chain.CertificateChainGenerator;
 import io.vertx.core.Vertx;
 import io.vertx.core.VertxOptions;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.http.Http2Settings;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpServerRequest;
@@ -72,6 +73,8 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
     static final String X509_SVID_TTL_PATH = "/api/x509-svid-ttl";
     static final String X509_SVID_REUSE_PATH = "/api/x509-svid-reuse";
     static final String STALLED_REQUESTS_PATH = "/api/stalled-requests";
+    // the number of requests that a connection to the fake Workload API serves at the same time
+    static final int MAX_CONCURRENT_STREAMS = 100;
     // The test resources of all test classes start together and stay until the last test, so a Workload API that
     // starts in a special state needs its own instance. The init arguments of such an instance name the prefix of its
     // configuration properties, 'x509' by default, and the number of requests it answers with UNAVAILABLE before it
@@ -189,7 +192,7 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
     }
 
     private void startGrpcServer() {
-        grpcServer = vertx.createHttpServer(new HttpServerOptions());
+        grpcServer = vertx.createHttpServer(grpcServerOptions());
         try {
             grpcServer.requestHandler(createGrpcServer())
                     .listen(grpcAddress)
@@ -199,6 +202,14 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
         } catch (Exception e) {
             throw new RuntimeException("Failed to start X509 test gRPC server", e);
         }
+    }
+
+    private static HttpServerOptions grpcServerOptions() {
+        return new HttpServerOptions()
+                .setInitialSettings(new Http2Settings().setMaxConcurrentStreams(MAX_CONCURRENT_STREAMS))
+                // The tests cancel hundreds of requests within seconds. By default, the server takes more than 200
+                // cancelled requests in 30 seconds for an attack and closes the connection.
+                .setHttp2RstFloodMaxRstFramePerWindow(0);
     }
 
     private GrpcServer createGrpcServer() {
@@ -417,7 +428,7 @@ public final class SpiffeX509TestResource implements QuarkusTestResourceLifecycl
                         request.response().setStatusCode(200).end(mode.name());
                     });
                 } else if (oldMode == X509Mode.GRPC_DOWN && newMode != X509Mode.GRPC_DOWN) {
-                    grpcServer = vertx.createHttpServer(new HttpServerOptions());
+                    grpcServer = vertx.createHttpServer(grpcServerOptions());
                     grpcServer.requestHandler(createGrpcServer())
                             .listen(grpcAddress)
                             .onComplete(ar -> {

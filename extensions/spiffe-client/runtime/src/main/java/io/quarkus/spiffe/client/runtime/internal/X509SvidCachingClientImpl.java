@@ -1,21 +1,16 @@
 package io.quarkus.spiffe.client.runtime.internal;
 
-import static io.quarkus.spiffe.client.runtime.internal.SpiffeClientConfig.X509SvidConfig.DEFAULT_REFRESH_INTERVAL;
-
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 
 import org.jboss.logging.Logger;
 
 import io.quarkus.core.AsyncVoidStartContext;
 import io.quarkus.core.StartContext;
 import io.quarkus.runtime.configuration.ConfigurationException;
-import io.quarkus.runtime.configuration.DurationConverter;
-import io.quarkus.spiffe.client.runtime.internal.SpiffeClientConfig.X509SvidConfig;
 import io.quarkus.spiffe.svid.x509.WorkloadCertificateDocument;
 import io.quarkus.spiffe.svid.x509.X509SvidCachingClient;
 import io.quarkus.spiffe.svid.x509.X509SvidClient;
@@ -71,20 +66,6 @@ public final class X509SvidCachingClientImpl implements X509SvidCachingClient {
         ((X509SvidCachingClientImpl) client).awaitFirstFetch().thenRun(context::startComplete);
     }
 
-    /**
-     * Fails the start of an application that sets the refresh interval, although it has no caching client. The
-     * configuration has no effect then, and the user should know about it.
-     */
-    public static void failIfRefreshIntervalIsSet(X509SvidConfig config) {
-        Duration refreshInterval = config.refreshInterval();
-        if (!refreshInterval.equals(DurationConverter.parseDuration(DEFAULT_REFRESH_INTERVAL))) {
-            throw new ConfigurationException("The '" + REFRESH_INTERVAL_PROPERTY + "' configuration property is set to "
-                    + refreshInterval + ", but the application does not inject the X509SvidCachingClient, so nothing"
-                    + " fetches the X.509-SVID. Inject the X509SvidCachingClient or remove the property.",
-                    Set.of(REFRESH_INTERVAL_PROPERTY));
-        }
-    }
-
     void start() {
         refreshTimer = vertx.setPeriodic(refreshInterval.toMillis(), ignored -> refresh());
         if (closed) {
@@ -119,11 +100,17 @@ public final class X509SvidCachingClientImpl implements X509SvidCachingClient {
 
     // completes when the first fetch is over, or when the application has waited long enough for it
     CompletableFuture<Void> awaitFirstFetch() {
-        return firstFetch.copy().orTimeout(startupWait.toMillis(), TimeUnit.MILLISECONDS).exceptionally(timeout -> {
-            LOG.warnf("No X.509-SVID was obtained from the Workload API within %s. The application starts without it and"
-                    + " the client keeps fetching.", startupWait);
-            return null;
+        CompletableFuture<Void> result = firstFetch.copy();
+        // A Vert.x timer and not CompletableFuture#orTimeout. For that method the JDK starts a thread that it never
+        // stops, and in dev mode this thread keeps the class loader of the application that started first.
+        long timer = vertx.setTimer(startupWait.toMillis(), ignored -> {
+            if (result.complete(null)) {
+                LOG.warnf("No X.509-SVID was obtained from the Workload API within %s. The application starts without it"
+                        + " and the client keeps fetching.", startupWait);
+            }
         });
+        result.whenComplete((ignored, failure) -> vertx.cancelTimer(timer));
+        return result;
     }
 
     // the periodic fetch
