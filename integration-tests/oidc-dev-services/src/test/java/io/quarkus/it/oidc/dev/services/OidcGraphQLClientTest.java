@@ -1,7 +1,7 @@
 package io.quarkus.it.oidc.dev.services;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.equalTo;
-import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -60,7 +60,7 @@ public class OidcGraphQLClientTest {
                     .body(equalTo("bob"));
         }
         // the access token is exchanged once, then the exchanged token is cached
-        assertEquals(tokenExchanges + 1, getTokenExchanges());
+        assertThat(getTokenExchanges()).isEqualTo(tokenExchanges + 1);
     }
 
     private static int getTokenExchanges() {

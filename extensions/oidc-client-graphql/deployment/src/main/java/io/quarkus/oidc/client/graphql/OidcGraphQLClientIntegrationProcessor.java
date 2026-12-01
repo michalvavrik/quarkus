@@ -149,8 +149,8 @@ class OidcGraphQLClientIntegrationProcessor {
             if (!graphQLTokenProducerInfo.configKeysToOidcClientsFromCombinedIndex.containsValue(oidcClient)) {
                 // ATM GraphQL extension processor relies on the combined index as well, this validation is in place
                 // so that we don't miss future changes
-                throw new IllegalStateException("GraphQL client with config key '%s' wasn't present in the combined index,"
-                        + " therefore Quarkus didn't generate required OIDC token provider");
+                throw new IllegalStateException(("GraphQL client with config key '%s' wasn't present in the combined index,"
+                        + " therefore Quarkus didn't generate required OIDC token provider").formatted(graphQLConfigKey));
             }
         });
         config.additionalOidcClients()
