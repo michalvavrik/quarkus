@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 
+import org.eclipse.microprofile.graphql.Name;
 import org.jboss.jandex.AnnotationInstance;
 import org.jboss.jandex.AnnotationTarget;
 import org.jboss.jandex.AnnotationValue;
@@ -18,6 +19,7 @@ import org.jboss.jandex.ClassInfo;
 import org.jboss.jandex.DotName;
 import org.jboss.jandex.IndexView;
 import org.jboss.jandex.MethodInfo;
+import org.jboss.jandex.MethodParameterInfo;
 
 import io.quarkus.arc.ArcContainer;
 import io.quarkus.arc.processor.DotNames;
@@ -49,6 +51,8 @@ class OidcTokenPropagationGraphQLProcessor {
     private static final DotName HEADER = DotName.createSimple(Header.class);
 
     private static final DotName HEADERS = DotName.createSimple(Headers.class);
+
+    private static final DotName NAME = DotName.createSimple(Name.class);
 
     @BuildStep
     FeatureBuildItem feature() {
@@ -190,8 +194,7 @@ class OidcTokenPropagationGraphQLProcessor {
                 annotation = "@AuthorizationHeader";
             } else {
                 for (AnnotationInstance header : currentInterface.annotationsWithRepeatable(HEADER, HEADERS)) {
-                    AnnotationValue name = header.value("name");
-                    if (name != null && "Authorization".equalsIgnoreCase(name.asString())) {
+                    if ("Authorization".equalsIgnoreCase(headerName(header))) {
                         annotation = "@Header";
                     }
                 }
@@ -204,6 +207,32 @@ class OidcTokenPropagationGraphQLProcessor {
                                 graphQLClientApi.name(), annotation, currentInterface.name()));
             }
         }
+    }
+
+    /**
+     * Resolves the header name like the SmallRye GraphQL client does, except for the {@code @Header} annotations which
+     * reference a header method without the {@code name} attribute.
+     */
+    private static String headerName(AnnotationInstance header) {
+        AnnotationValue name = header.value("name");
+        if (name != null && !name.asString().isEmpty()) {
+            return name.asString();
+        }
+        if (header.target().kind() != AnnotationTarget.Kind.METHOD_PARAMETER) {
+            return null;
+        }
+        MethodParameterInfo parameter = header.target().asMethodParameter();
+        AnnotationInstance parameterName = parameter.declaredAnnotation(NAME);
+        if (parameterName != null) {
+            return parameterName.value().asString();
+        }
+        // the parameter name is not known if the code is compiled without the '-parameters' option
+        return parameter.name() == null ? null : camelToKebab(parameter.name());
+    }
+
+    // same conversion as the SmallRye GraphQL client applies to the header names derived from the parameter names
+    private static String camelToKebab(String input) {
+        return String.join("-", input.split("(?=\\p{javaUpperCase})"));
     }
 
     /**

@@ -2089,6 +2089,12 @@ Set the `quarkus.oidc-client.token-cache-max-size` property of the `OidcClient` 
 
 * The `@AccessToken` annotation is only supported on the `@GraphQLClientApi` interface, not on its methods or parent interfaces.
 * The access token is only propagated with the operations executed over HTTP, not over WebSocket, so a GraphQL client which propagates it cannot have subscriptions.
+* A GraphQL client which propagates the access token must not set the `Authorization` header in any other way.
+Otherwise, its requests carry two `Authorization` headers.
+The build fails if the client sets the header with the `@AuthorizationHeader` annotation, or with a `@Header` annotation whose name is `Authorization`.
+The startup fails if the `quarkus.smallrye-graphql-client."client-key".header.Authorization` configuration property sets the header.
+The startup also fails if the `client-key/mp-graphql/username` and `client-key/mp-graphql/password` configuration properties set the HTTP Basic authentication credentials.
+A `@Header` annotation which references a header method without the `name` attribute is not detected.
 * GraphQL clients which share a configuration key, including dynamic clients, also share the access token propagation.
 A GraphQL client which needs a different setup must use a different `configKey`.
 ifndef::no-quarkus-oidc-client-graphql[]
