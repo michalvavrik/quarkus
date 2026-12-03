@@ -12,7 +12,6 @@ import io.quarkus.spiffe.client.SpiffeAuthorizationException;
 import io.quarkus.spiffe.client.SpiffeConnectionException;
 import io.smallrye.mutiny.Uni;
 import io.vertx.core.Vertx;
-import io.vertx.core.internal.VertxInternal;
 
 final class CachedSvid<T> {
 
@@ -75,11 +74,9 @@ final class CachedSvid<T> {
         kept = new Kept<>(svid, expiry.apply(svid));
         // The reload starts with the first SVID, so a client that is never asked for the SVID never requests it.
         if (reloadStarted.compareAndSet(false, true)) {
-            // The timer runs on a context of its own. Vertx.setPeriodic would schedule it on the context of the caller
-            // whose request brought the first SVID. When that context belongs to a verticle, undeploying the verticle
-            // would cancel the reload for good.
-            reloadTimer = ((VertxInternal) vertx).createEventLoopContext().setPeriodic(reloadInterval.toMillis(),
-                    this::reload);
+            // Vert.x binds a periodic timer to the event loop context of the caller, not to the duplicated context of
+            // the request that brought the first SVID, and runs every reload on a new duplicated context.
+            reloadTimer = vertx.setPeriodic(reloadInterval.toMillis(), this::reload);
         }
         if (closed) {
             // closed meanwhile, a closed cache keeps nothing and does not reload

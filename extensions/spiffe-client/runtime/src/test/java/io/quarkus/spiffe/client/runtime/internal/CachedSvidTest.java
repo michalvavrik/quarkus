@@ -23,13 +23,12 @@ import org.junit.jupiter.api.Test;
 
 import io.quarkus.spiffe.client.SpiffeAuthorizationException;
 import io.quarkus.spiffe.client.SpiffeConnectionException;
+import io.smallrye.common.vertx.ContextLocals;
+import io.smallrye.common.vertx.VertxContext;
 import io.smallrye.mutiny.Uni;
 import io.smallrye.mutiny.subscription.UniEmitter;
-import io.vertx.core.Future;
-import io.vertx.core.VerticleBase;
+import io.vertx.core.Context;
 import io.vertx.core.Vertx;
-import io.vertx.core.internal.ContextInternal;
-import io.vertx.core.internal.VertxInternal;
 
 class CachedSvidTest {
 
@@ -40,6 +39,7 @@ class CachedSvidTest {
     // long enough that no request times out during a test
     private static final Duration PATIENT = Duration.ofMinutes(1);
     private static final Duration IMPATIENT = Duration.ofMillis(200);
+    private static final String REQUEST_DATA = "request-data";
 
     private static Vertx vertx;
 
@@ -131,19 +131,36 @@ class CachedSvidTest {
     }
 
     @Test
-    void reloadOutlivesTheVerticleWhoseRequestBroughtTheFirstSvid() throws Exception {
-        StubWorkloadApi api = new StubWorkloadApi();
-        CachedSvid<Svid> cache = cache(api, EVERY_100_MILLIS, PATIENT);
-        // the stub answers at once, so the first SVID arrives on the context of the verticle
-        String deployment = vertx.deployVerticle(new VerticleBase() {
-            @Override
-            public Future<?> start() {
-                return Future.fromCompletionStage(cache.get().subscribeAsCompletionStage());
-            }
-        }).await(TIMEOUT);
-        vertx.undeploy(deployment).await(TIMEOUT);
-        api.svid = new Svid(Instant.now().plus(Duration.ofDays(2)));
-        eventually().until(() -> get(cache) == api.svid);
+    void reloadDoesNotRunOnTheContextOfTheRequestThatBroughtTheFirstSvid() {
+        // the context of each request to the Workload API, and the request data that the request saw
+        List<Context> contexts = new CopyOnWriteArrayList<>();
+        List<String> requestData = new CopyOnWriteArrayList<>();
+        Svid svid = new Svid(Instant.now().plus(Duration.ofDays(1)));
+        CachedSvid<Svid> cache = new CachedSvid<>("test SVID", vertx, EVERY_100_MILLIS, PATIENT, () -> {
+            contexts.add(Vertx.currentContext());
+            requestData.add(ContextLocals.get(REQUEST_DATA, "none"));
+            return Uni.createFrom().item(svid);
+        }, Svid::expiry);
+        caches.add(cache);
+        // Vert.x handles each HTTP request on a duplicated context of its own, and the request keeps its data there
+        Context request = VertxContext.createNewDuplicatedContext(vertx.getOrCreateContext());
+        CompletableFuture<Svid> first = new CompletableFuture<>();
+        request.runOnContext(ignored -> {
+            ContextLocals.put(REQUEST_DATA, "the request that brought the first SVID");
+            cache.get().subscribe().with(first::complete, first::completeExceptionally);
+        });
+        assertThat(first).succeedsWithin(TIMEOUT).isSameAs(svid);
+        // the first request and two reloads
+        eventually().until(() -> contexts.size() >= 3);
+        List<Context> seen = List.copyOf(contexts);
+        assertThat(seen.get(0)).isSameAs(request);
+        assertThat(seen.subList(1, 3)).allSatisfy(reload -> {
+            assertThat(reload).isNotSameAs(request);
+            assertThat(VertxContext.isDuplicatedContext(reload)).as("the reload runs on a duplicated context").isTrue();
+        });
+        assertThat(seen.get(1)).as("each reload has a context of its own").isNotSameAs(seen.get(2));
+        assertThat(List.copyOf(requestData).subList(0, 3))
+                .containsExactly("the request that brought the first SVID", "none", "none");
     }
 
     @Test
@@ -309,24 +326,20 @@ class CachedSvidTest {
     private record Svid(Instant expiry) {
     }
 
-    // a Vert.x instance that knows which of its periodic timers are still scheduled, including those of its contexts
+    // a Vert.x instance that knows which of its periodic timers are still scheduled
     private static final class TimerTracker {
 
         private final Set<Long> active = ConcurrentHashMap.newKeySet();
         private final Vertx vertx;
 
         TimerTracker(Vertx delegate) {
-            this.vertx = (Vertx) Proxy.newProxyInstance(VertxInternal.class.getClassLoader(),
-                    new Class<?>[] { VertxInternal.class }, (proxy, method, args) -> {
+            this.vertx = (Vertx) Proxy.newProxyInstance(Vertx.class.getClassLoader(), new Class<?>[] { Vertx.class },
+                    (proxy, method, args) -> {
                         Object result = method.invoke(delegate, args);
-                        switch (method.getName()) {
-                            case "setPeriodic" -> active.add((Long) result);
-                            case "cancelTimer" -> active.remove((Long) args[0]);
-                            case "createEventLoopContext" -> {
-                                return tracked((ContextInternal) result);
-                            }
-                            default -> {
-                            }
+                        if (method.getName().equals("setPeriodic")) {
+                            active.add((Long) result);
+                        } else if (method.getName().equals("cancelTimer")) {
+                            active.remove((Long) args[0]);
                         }
                         return result;
                     });
@@ -338,17 +351,6 @@ class CachedSvidTest {
 
         Set<Long> active() {
             return Set.copyOf(active);
-        }
-
-        private ContextInternal tracked(ContextInternal context) {
-            return (ContextInternal) Proxy.newProxyInstance(ContextInternal.class.getClassLoader(),
-                    new Class<?>[] { ContextInternal.class }, (proxy, method, args) -> {
-                        Object result = method.invoke(context, args);
-                        if (method.getName().equals("setPeriodic")) {
-                            active.add((Long) result);
-                        }
-                        return result;
-                    });
         }
     }
 
