@@ -71,6 +71,26 @@ public class ResolvedJVMRequirementsTest {
     }
 
     @Test
+    public void jdkModulesMissingFromTheBuildJdkAreRendered() throws BuildException {
+        // Java 21 has jdk.random but not jdk.internal.md, and Java 25 has jdk.internal.md but not jdk.random.
+        // Whichever of the two runs this test, one of the modules is missing from it.
+        // Both must still be rendered, because the application may run on the other JDK.
+        ResolvedJVMRequirements requirements = new ResolvedJVMRequirements(
+                List.of(new ModuleOpenBuildItem("jdk.random", "app", "jdk.random")),
+                List.of(new ModuleExportBuildItem("jdk.internal.md", "app", "jdk.internal.markdown")),
+                List.of());
+        Attributes attributes = new Attributes();
+
+        requirements.renderAddOpensElementToJarManifest(attributes);
+
+        assertThat(attributes.getValue("Add-Opens")).isEqualTo("jdk.random/jdk.random");
+        assertThat(attributes.getValue("Add-Exports")).isEqualTo("jdk.internal.md/jdk.internal.markdown");
+        assertThat(requirements.renderAsJvmArguments()).containsExactly(
+                "--add-opens=jdk.random/jdk.random=ALL-UNNAMED",
+                "--add-exports=jdk.internal.md/jdk.internal.markdown=ALL-UNNAMED");
+    }
+
+    @Test
     public void configuredManifestEntriesAreKeptWhenNoJdkModuleIsRequired() throws BuildException {
         ResolvedJVMRequirements requirements = new ResolvedJVMRequirements(
                 List.of(new ModuleOpenBuildItem("io.vertx.core", "io.quarkus.vertx.utils", "io.vertx.core.impl")),

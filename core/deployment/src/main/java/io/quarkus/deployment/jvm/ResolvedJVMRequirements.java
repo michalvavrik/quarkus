@@ -1,6 +1,5 @@
 package io.quarkus.deployment.jvm;
 
-import java.lang.module.ModuleFinder;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -14,6 +13,7 @@ import io.quarkus.builder.item.SimpleBuildItem;
 import io.quarkus.deployment.builditem.ModuleEnableNativeAccessBuildItem;
 import io.quarkus.deployment.builditem.ModuleExportBuildItem;
 import io.quarkus.deployment.builditem.ModuleOpenBuildItem;
+import io.quarkus.modular.spi.model.AppModuleModel;
 
 /**
  * Represents requirements and restrictions on the runtime.
@@ -103,15 +103,17 @@ public final class ResolvedJVMRequirements extends SimpleBuildItem {
     // java -jar silently ignores an unknown module in the manifest, but launchers that turn the manifest entries
     // into command line options, such as JBang, make the JVM print the warning on every start;
     // this check leaves out library modules and the GraalVM builder module, which only exists inside native-image
-    private static boolean isSystemModule(String moduleName) {
-        return ModuleFinder.ofSystem().find(moduleName).isPresent();
+    // the check goes by the module name and does not ask the JDK that runs the build which modules it has,
+    // because the application may run on another JDK, and JDKs differ in their modules by vendor and by version
+    private static boolean isJdkModule(String moduleName) {
+        return AppModuleModel.isJdkModule(moduleName);
     }
 
     private List<String> classPathModulePackagesToOpen() {
         // a list but we keep it sorted
         final List<String> modulesToAddOpens = new ArrayList<>(addOpens.size() * 3);
         for (ModuleOpenBuildItem moduleOpenBuildItem : addOpens) {
-            if (!isSystemModule(moduleOpenBuildItem.openedModuleName())) {
+            if (!isJdkModule(moduleOpenBuildItem.openedModuleName())) {
                 continue;
             }
             for (String packageName : moduleOpenBuildItem.packageNames()) {
@@ -131,7 +133,7 @@ public final class ResolvedJVMRequirements extends SimpleBuildItem {
         // a list but we keep it sorted
         final List<String> modulesToAddExports = new ArrayList<>(addExports.size() * 3);
         for (ModuleExportBuildItem moduleExportBuildItem : addExports) {
-            if (!isSystemModule(moduleExportBuildItem.exportedModuleName())) {
+            if (!isJdkModule(moduleExportBuildItem.exportedModuleName())) {
                 continue;
             }
             for (String packageName : moduleExportBuildItem.packageNames()) {
