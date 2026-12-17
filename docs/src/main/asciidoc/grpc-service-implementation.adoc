@@ -597,6 +597,13 @@ public class HelloService implements Greeter {
 }
 ----
 
+When Quarkus Security denies a gRPC request, the client receives one of the following status codes:
+
+* `UNAUTHENTICATED` when the request does not have valid credentials.
+For example, an anonymous caller invokes the `sayHello` method.
+* `PERMISSION_DENIED` when the caller is authenticated but does not have the required permission.
+For example, a caller without the `admin` role invokes the `sayHello` method.
+
 Most of the examples of the supported mechanisms send authentication headers, please refer to the xref:grpc-service-consumption.adoc[gRPC Headers]
 section of the Consuming a gRPC Service guide for more information about the gRPC headers.
 
