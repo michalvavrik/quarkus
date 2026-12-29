@@ -189,12 +189,18 @@ public class SecurityProcessor {
         authorizationTypeToSecurityAnnotations.put(SECURITY_CHECK, new HashSet<>(SECURITY_CHECK_ANNOTATIONS));
         additionalSecurityAnnotationBuildItems.forEach(i -> authorizationTypeToSecurityAnnotations
                 .computeIfAbsent(i.getAuthorizationType(), k -> new HashSet<>()).add(i.getSecurityAnnotationName()));
-        return new AuthorizationTypeToSecurityAnnotationsBuildItem(authorizationTypeToSecurityAnnotations);
+        Set<DotName> securityAnnotationsWithMetaAnnotationSupport = additionalSecurityAnnotationBuildItems.stream()
+                .filter(AdditionalSecurityAnnotationBuildItem::isMetaAnnotationSupported)
+                .map(AdditionalSecurityAnnotationBuildItem::getSecurityAnnotationName)
+                .collect(Collectors.toSet());
+        return new AuthorizationTypeToSecurityAnnotationsBuildItem(authorizationTypeToSecurityAnnotations,
+                securityAnnotationsWithMetaAnnotationSupport);
     }
 
     @BuildStep
     SecurityTransformerBuildItem createSecurityTransformerBuildItem(
             AuthorizationTypeToSecurityAnnotationsBuildItem authorizationTypeToSecurityAnnotations,
+            CombinedIndexBuildItem combinedIndexBuildItem,
             List<SecuredTopLevelInterfaceBuildItem> securedTopLevelInterfaceBuildItems,
             List<SecuredInterfaceAnnotationBuildItem> securedInterfacePredicates) {
 
@@ -209,8 +215,12 @@ public class SecurityProcessor {
                 .map(SecuredTopLevelInterfaceBuildItem::getTopLevelInterfaceName)
                 .collect(Collectors.toSet());
         boolean interfaceSecurityEnabled = !securedInterfacePredicates.isEmpty() || !securedTopLevelInterfaces.isEmpty();
-        return new SecurityTransformerBuildItem(authorizationTypeToSecurityAnnotations.result, isInterfaceWithTransformations,
-                securedAnnotations, interfaceSecurityEnabled, securedTopLevelInterfaces);
+        Map<DotName, AnnotationInstance> metaAnnotationToSecurityAnnotation = authorizationTypeToSecurityAnnotations
+                .findMetaAnnotations(combinedIndexBuildItem.getIndex());
+        return new SecurityTransformerBuildItem(
+                authorizationTypeToSecurityAnnotations.resultWithMetaAnnotations(metaAnnotationToSecurityAnnotation),
+                metaAnnotationToSecurityAnnotation, isInterfaceWithTransformations, securedAnnotations,
+                interfaceSecurityEnabled, securedTopLevelInterfaces);
     }
 
     @BuildStep
@@ -218,6 +228,7 @@ public class SecurityProcessor {
             AuthorizationTypeToSecurityAnnotationsBuildItem authorizationTypeToSecurityAnnotations) {
         // we need the combined index to contain security annotations in order to check for repeatable annotations
         // (we do not hardcode here knowledge which annotation is repeatable and which one isn't, so we check all)
+        // meta-annotations are not registered here, because they are found in the combined index
         var securityAnnotationsNames = getAllSecurityAnnotations(authorizationTypeToSecurityAnnotations.result)
                 .stream().map(DotName::toString).toArray(String[]::new);
         return new AdditionalIndexedClassesBuildItem(securityAnnotationsNames);
@@ -1629,11 +1640,97 @@ public class SecurityProcessor {
 
     private static final class AuthorizationTypeToSecurityAnnotationsBuildItem extends SimpleBuildItem {
 
+        // security annotations without meta-annotations
         private final Map<AuthorizationType, Set<DotName>> result;
+        private final Set<DotName> securityAnnotationsWithMetaAnnotationSupport;
 
         private AuthorizationTypeToSecurityAnnotationsBuildItem(
-                Map<AuthorizationType, Set<DotName>> authorizationTypeToSecurityAnnotations) {
+                Map<AuthorizationType, Set<DotName>> authorizationTypeToSecurityAnnotations,
+                Set<DotName> securityAnnotationsWithMetaAnnotationSupport) {
             this.result = Collections.unmodifiableMap(authorizationTypeToSecurityAnnotations);
+            this.securityAnnotationsWithMetaAnnotationSupport = Collections
+                    .unmodifiableSet(securityAnnotationsWithMetaAnnotationSupport);
+        }
+
+        /**
+         * A meta-annotation is an annotation annotated with a security annotation that supports meta-annotations,
+         * either directly or through another meta-annotation.
+         *
+         * @return meta-annotation name to the actual security annotation
+         */
+        private Map<DotName, AnnotationInstance> findMetaAnnotations(IndexView index) {
+            Map<DotName, AnnotationInstance> metaAnnotationToSecurityAnnotation = new HashMap<>();
+            for (DotName securityAnnotationName : securityAnnotationsWithMetaAnnotationSupport) {
+                for (AnnotationInstance securityAnnotation : index.getAnnotations(securityAnnotationName)) {
+                    collectMetaAnnotations(securityAnnotation, securityAnnotation, index,
+                            metaAnnotationToSecurityAnnotation);
+                }
+            }
+            // a meta-annotation must have exactly one security annotation, otherwise its actual security annotation is unclear
+            // a class or method must not combine a meta-annotation with another security annotation
+            Set<DotName> securityAnnotations = new HashSet<>(getAllSecurityAnnotations(result));
+            securityAnnotations.addAll(metaAnnotationToSecurityAnnotation.keySet());
+            for (DotName metaAnnotation : metaAnnotationToSecurityAnnotation.keySet()) {
+                ClassInfo metaAnnotationClass = index.getClassByName(metaAnnotation);
+                if (metaAnnotationClass.hasDeclaredAnnotation(DotName.REPEATABLE_NAME)) {
+                    // a repeated annotation is placed in a container annotation, which is not a security annotation
+                    throw new RuntimeException(
+                            "Annotation '%s' is a meta-annotation of the '%s' security annotation and must not be repeatable"
+                                    .formatted(metaAnnotation, metaAnnotationToSecurityAnnotation.get(metaAnnotation).name()));
+                }
+                validateSecurityAnnotationsNotCombined(metaAnnotationClass, securityAnnotations);
+                for (AnnotationInstance instance : index.getAnnotations(metaAnnotation)) {
+                    validateSecurityAnnotationsNotCombined(instance.target(), securityAnnotations);
+                }
+            }
+            return metaAnnotationToSecurityAnnotation;
+        }
+
+        private static void collectMetaAnnotations(AnnotationInstance annotation, AnnotationInstance securityAnnotation,
+                IndexView index, Map<DotName, AnnotationInstance> metaAnnotationToSecurityAnnotation) {
+            AnnotationTarget target = annotation.target();
+            if (target != null && target.kind() == AnnotationTarget.Kind.CLASS && target.asClass().isAnnotation()
+                    && metaAnnotationToSecurityAnnotation.putIfAbsent(target.asClass().name(), securityAnnotation) == null) {
+                // the meta-annotation can be placed on another annotation
+                for (AnnotationInstance metaAnnotation : index.getAnnotations(target.asClass().name())) {
+                    collectMetaAnnotations(metaAnnotation, securityAnnotation, index, metaAnnotationToSecurityAnnotation);
+                }
+            }
+        }
+
+        // a meta-annotation has the authorization type of its actual security annotation
+        private Map<AuthorizationType, Set<DotName>> resultWithMetaAnnotations(
+                Map<DotName, AnnotationInstance> metaAnnotationToSecurityAnnotation) {
+            Map<AuthorizationType, Set<DotName>> resultWithMetaAnnotations = new EnumMap<>(AuthorizationType.class);
+            result.forEach((authorizationType, securityAnnotations) -> {
+                Set<DotName> withMetaAnnotations = new HashSet<>(securityAnnotations);
+                metaAnnotationToSecurityAnnotation.forEach((metaAnnotation, securityAnnotation) -> {
+                    if (securityAnnotations.contains(securityAnnotation.name())) {
+                        withMetaAnnotations.add(metaAnnotation);
+                    }
+                });
+                resultWithMetaAnnotations.put(authorizationType, withMetaAnnotations);
+            });
+            return resultWithMetaAnnotations;
+        }
+
+        private static void validateSecurityAnnotationsNotCombined(AnnotationTarget target,
+                Set<DotName> securityAnnotations) {
+            if (target == null
+                    || (target.kind() != AnnotationTarget.Kind.CLASS && target.kind() != AnnotationTarget.Kind.METHOD)) {
+                return;
+            }
+            List<DotName> targetSecurityAnnotations = target.asDeclaration().declaredAnnotations().stream()
+                    .map(AnnotationInstance::name).filter(securityAnnotations::contains).toList();
+            if (targetSecurityAnnotations.size() > 1) {
+                String targetName = target.kind() == AnnotationTarget.Kind.CLASS
+                        ? "Class '%s'".formatted(target.asClass().name())
+                        : "Method '%s'".formatted(SecurityProcessor.toString(target.asMethod()));
+                throw new RuntimeException("""
+                        %s is annotated with '%s' and '%s' security annotations,
+                        however security annotations cannot be combined.
+                        """.formatted(targetName, targetSecurityAnnotations.get(0), targetSecurityAnnotations.get(1)));
+            }
         }
     }
 }

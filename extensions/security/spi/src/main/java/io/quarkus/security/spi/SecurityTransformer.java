@@ -41,8 +41,19 @@ public sealed interface SecurityTransformer permits SecurityTransformerImpl {
 
     boolean isSecurityAnnotation(Collection<AnnotationInstance> annotationInstances);
 
+    /**
+     * Finds the first security annotation among the annotation instances.
+     * For a meta-annotation, this method returns the actual security annotation, as described in
+     * {@link #findFirstSecurityAnnotation(AnnotationTarget, AuthorizationType...)}.
+     */
     Optional<AnnotationInstance> findFirstSecurityAnnotation(Collection<AnnotationInstance> annotationInstances);
 
+    /**
+     * Finds the first security annotation of the annotation target.
+     * For a meta-annotation, this method returns the actual security annotation named by
+     * {@link AdditionalSecurityAnnotationBuildItem#getSecurityAnnotationName()}, never the meta-annotation.
+     * Its target is then a meta-annotation, not the annotation target.
+     */
     Optional<AnnotationInstance> findFirstSecurityAnnotation(AnnotationTarget annotationTarget,
             AuthorizationType... authorizationTypes);
 
