@@ -1714,6 +1714,7 @@ public class SecurityProcessor {
                                 """
                                         Annotation '%s' is a meta-annotation of the '%s' security annotation, but it is not indexed.
                                         Please consult https://quarkus.io/guides/cdi-reference#bean_discovery on how to make the module containing the code discoverable by Quarkus.
+                                        If the annotation comes from a Quarkus extension, the extension can index it with an AdditionalIndexedClassesBuildItem.
                                         """
                                         .formatted(notIndexedAnnotation.name(), annotation.name()));
                     }
