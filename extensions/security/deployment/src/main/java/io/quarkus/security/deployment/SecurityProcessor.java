@@ -1,6 +1,7 @@
 package io.quarkus.security.deployment;
 
 import static io.quarkus.arc.processor.DotNames.NO_CLASS_INTERCEPTORS;
+import static io.quarkus.commons.classloading.ClassLoaderHelper.fromClassNameToResourceName;
 import static io.quarkus.deployment.pkg.steps.NativeImageFutureDefault.RUN_TIME_INITIALIZE_SECURITY_PROVIDERS;
 import static io.quarkus.gizmo2.desc.MethodDesc.of;
 import static io.quarkus.security.deployment.DotNames.AUTHENTICATED;
@@ -102,6 +103,7 @@ import io.quarkus.deployment.builditem.nativeimage.NativeImageSecurityProviderBu
 import io.quarkus.deployment.builditem.nativeimage.ReflectiveClassBuildItem;
 import io.quarkus.deployment.builditem.nativeimage.RuntimeInitializedClassBuildItem;
 import io.quarkus.deployment.execannotations.ExecutionModelAnnotationsAllowedBuildItem;
+import io.quarkus.deployment.index.LazyIndexer;
 import io.quarkus.deployment.pkg.NativeConfig;
 import io.quarkus.deployment.pkg.builditem.CurateOutcomeBuildItem;
 import io.quarkus.deployment.pkg.builditem.JarTreeShakeExcludedArtifactBuildItem;
@@ -1683,7 +1685,40 @@ public class SecurityProcessor {
                     validateSecurityAnnotationsNotCombined(instance.target(), securityAnnotations);
                 }
             }
+            validateMetaAnnotationsIndexed(index, metaAnnotationToSecurityAnnotation);
             return metaAnnotationToSecurityAnnotation;
+        }
+
+        // meta-annotations are found in the index, so a meta-annotation that is not indexed would secure nothing
+        private void validateMetaAnnotationsIndexed(IndexView index,
+                Map<DotName, AnnotationInstance> metaAnnotationToSecurityAnnotation) {
+            Set<DotName> usedAnnotations = new HashSet<>();
+            for (ClassInfo classInfo : index.getKnownClasses()) {
+                usedAnnotations.addAll(classInfo.annotationsMap().keySet());
+            }
+            ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+            // annotations of the not indexed annotations are indexed as well
+            LazyIndexer notIndexedAnnotations = new LazyIndexer(classLoader, index);
+            for (DotName annotation : usedAnnotations) {
+                // the lazy indexer fails for a missing class, which is normal for an annotation, for example a compile-only one
+                if (index.getClassByName(annotation) == null
+                        && classLoader.getResource(fromClassNameToResourceName(annotation.toString())) != null) {
+                    notIndexedAnnotations.add(annotation.toString());
+                }
+            }
+            for (ClassInfo notIndexedAnnotation : notIndexedAnnotations.complete().index().getKnownClasses()) {
+                for (AnnotationInstance annotation : notIndexedAnnotation.declaredAnnotations()) {
+                    if (securityAnnotationsWithMetaAnnotationSupport.contains(annotation.name())
+                            || metaAnnotationToSecurityAnnotation.containsKey(annotation.name())) {
+                        throw new RuntimeException(
+                                """
+                                        Annotation '%s' is a meta-annotation of the '%s' security annotation, but it is not indexed.
+                                        Please consult https://quarkus.io/guides/cdi-reference#bean_discovery on how to make the module containing the code discoverable by Quarkus.
+                                        """
+                                        .formatted(notIndexedAnnotation.name(), annotation.name()));
+                    }
+                }
+            }
         }
 
         private static void collectMetaAnnotations(AnnotationInstance annotation, AnnotationInstance securityAnnotation,
