@@ -27,8 +27,7 @@ public sealed interface SecurityTransformer permits SecurityTransformerImpl {
         /**
          * Authorization policies are performed for incoming requests.
          * They can be either global or restricted to certain methods by annotations.
-         * Only the {@code io.quarkus.vertx.http.security.AuthorizationPolicy} annotation and its meta-annotations
-         * have this type.
+         * An annotation of this type must have a {@code name} member that holds the policy name.
          */
         AUTHORIZATION_POLICY
     }
